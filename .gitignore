@@ -1,0 +1,17 @@
+target/
+data/
+.env
+.env.*
+*.mv.db
+*.trace.db
+android-app/.gradle/
+android-app/.kotlin/
+android-app/**/build/
+android-app/local.properties
+android-app/app/google-services.json
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+service-account*.json

@@ -1,0 +1,3 @@
+-keep class vn.medipass.android.api.** { *; }
+-keepattributes Signature
+-keepattributes *Annotation*

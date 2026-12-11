@@ -1,0 +1,44 @@
+server:
+  port: ${SERVER_PORT:8091}
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 6MB
+    session:
+      cookie:
+        http-only: true
+        same-site: strict
+        secure: ${COOKIE_SECURE:false}
+spring:
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:h2:file:./data/medipass;MODE=MySQL;DB_CLOSE_ON_EXIT=FALSE}
+    username: ${SPRING_DATASOURCE_USERNAME:sa}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
+  jpa:
+    hibernate:
+      ddl-auto: ${SPRING_JPA_HIBERNATE_DDL_AUTO:update}
+    open-in-view: false
+  h2:
+    console:
+      enabled: false
+  jackson:
+    default-property-inclusion: non_null
+  mail:
+    host: ${SMTP_HOST:}
+    port: ${SMTP_PORT:587}
+    username: ${SMTP_USERNAME:}
+    password: ${SMTP_PASSWORD:}
+    properties:
+      mail.smtp.auth: ${SMTP_AUTH:true}
+      mail.smtp.starttls.enable: ${SMTP_STARTTLS:true}
+medipass:
+  crypto-key: ${MEDIPASS_CRYPTO_KEY:}
+  audit-key: ${MEDIPASS_AUDIT_KEY:}
+  webauthn-rp-id: ${WEBAUTHN_RP_ID:localhost}
+  webauthn-origin: ${WEBAUTHN_ORIGIN:http://localhost:8091}
+  mail-from: ${MEDIPASS_MAIL_FROM:no-reply@medipass.local}
+  bootstrap-admin-email: ${MEDIPASS_BOOTSTRAP_ADMIN_EMAIL:}
+  bootstrap-admin-password: ${MEDIPASS_BOOTSTRAP_ADMIN_PASSWORD:}
+  fcm:
+    project-id: ${MEDIPASS_FCM_PROJECT_ID:}
+    service-account: ${MEDIPASS_FCM_SERVICE_ACCOUNT:}

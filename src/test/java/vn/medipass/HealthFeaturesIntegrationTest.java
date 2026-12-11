@@ -1,0 +1,583 @@
+package vn.medipass;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.Cookie;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.http.MediaType;
+import org.springframework.mail.javamail.JavaMailSender;
+import org.springframework.mock.web.MockHttpSession;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.zip.ZipInputStream;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.MOCK,
+    properties = {
+        "spring.datasource.url=jdbc:h2:mem:account-lifecycle-test;DB_CLOSE_DELAY=-1",
+        "spring.jpa.hibernate.ddl-auto=create-drop",
+        "spring.mail.host=localhost",
+        "medipass.crypto-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "medipass.audit-key=integration-test-only-audit-key-change-me",
+        "medipass.bootstrap-admin-email=admin-integration@example.test",
+        "medipass.bootstrap-admin-password=StrongAdminPassword123"
+    }
+)
+@AutoConfigureMockMvc
+class HealthFeaturesIntegrationTest {
+    private static final String PATIENT_EMAIL = "health-features-patient@example.test";
+    private static final String DOCTOR_EMAIL = "health-features-doctor@example.test";
+    private static final String PASSWORD = "StrongHealthPassword123";
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper json;
+    @Autowired AccountRepository accounts;
+    @Autowired PasswordEncoder passwords;
+    @Autowired HealthDocumentRepository documents;
+    @Autowired PatientProfileRepository profiles;
+    @Autowired HealthReminderRepository reminders;
+    @Autowired ShareSessionRepository shares;
+    @Autowired HealthRecordRepository records;
+    @Autowired AuditEventRepository auditEvents;
+    @Autowired AuditService audit;
+    @Autowired SecurityAlertService securityAlerts;
+    @Autowired PrivacyConsentLedger consentLedger;
+    @Autowired TrustedDeviceRepository trustedDevices;
+    @Autowired CryptoService crypto;
+    @MockBean JavaMailSender mailSender;
+
+    @Test
+    void healthDataSyncAndDoctorReviewAreBoundToTheApprovedShare() throws Exception {
+        createAccount(PATIENT_EMAIL, AccountRole.PATIENT);
+        createAccount(DOCTOR_EMAIL, AccountRole.DOCTOR);
+        Csrf patientCsrf = csrf();
+        MockHttpSession patientSession = login(PATIENT_EMAIL, patientCsrf);
+
+        mvc.perform(put("/api/profile")
+                .session(patientSession)
+                .cookie(patientCsrf.cookie())
+                .header("X-XSRF-TOKEN", patientCsrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                    "bloodType", "A+",
+                    "allergies", "Peanuts",
+                    "chronicConditions", "Asthma",
+                    "currentMedications", "Inhaler",
+                    "emergencyContactName", "Contact",
+                    "emergencyContactPhone", "0900000000"
+                ))))
+            .andExpect(status().isOk());
+        PatientProfile profile = profiles.findById(PATIENT_EMAIL).orElseThrow();
+        assertFalse(profile.encryptedPayload.contains("Peanuts"));
+
+        Csrf doctorCsrf = csrf();
+        MockHttpSession doctorSession = login(DOCTOR_EMAIL, doctorCsrf);
+        byte[] image = {(byte) 0xff, (byte) 0xd8, (byte) 0xff, 1, 2, 3};
+        byte[] expectedImage = image.clone();
+        String documentId = UUID.randomUUID().toString();
+        MockMultipartFile photo = new MockMultipartFile("file", "test.jpg", "image/jpeg", image);
+        mvc.perform(multipart("/api/documents")
+                .file(photo)
+                .param("title", "Lab report")
+                .param("type", "Xét nghiệm")
+                .param("clientId", documentId)
+                .param("visitDate", "2026-03-20")
+                .param("facilityName", "Clinic")
+                .param("diagnosis", "Routine follow-up")
+                .session(patientSession)
+                .cookie(patientCsrf.cookie())
+                .header("X-XSRF-TOKEN", patientCsrf.token()))
+            .andExpect(status().isOk());
+        HealthDocument storedDocument = documents.findById(documentId).orElseThrow();
+        assertFalse(storedDocument.encryptedContent.contains(java.util.Base64.getEncoder().encodeToString(expectedImage)));
+        assertEquals("2026-03-20", storedDocument.visitDate);
+        assertEquals("Clinic", storedDocument.facilityName);
+        assertEquals("Routine follow-up", storedDocument.diagnosis);
+
+        ShareSession share = createApprovedShare(documentId);
+        MvcResult sharedDocuments = mvc.perform(get("/api/shares/{id}/documents", share.id)
+                .session(doctorSession))
+            .andExpect(status().isOk())
+            .andReturn();
+        JsonNode documentList = json.readTree(sharedDocuments.getResponse().getContentAsByteArray());
+        assertEquals(1, documentList.size());
+        mvc.perform(get("/api/shares/{shareId}/documents/{documentId}/content", share.id, documentId)
+                .session(doctorSession))
+            .andExpect(status().isOk())
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().bytes(expectedImage));
+        mvc.perform(get("/api/shares/{id}/profile", share.id).session(doctorSession))
+            .andExpect(status().isOk());
+        mvc.perform(get("/api/documents").session(doctorSession))
+            .andExpect(status().isForbidden());
+
+        share = shares.findById(share.id).orElseThrow();
+        share.encryptedScope = crypto.encrypt(json.writeValueAsString(List.of("Hồ sơ tóm tắt")));
+        shares.save(share);
+        mvc.perform(get("/api/shares/{shareId}/documents/{documentId}/content", share.id, documentId)
+                .session(doctorSession))
+            .andExpect(status().isForbidden());
+
+        mvc.perform(post("/api/shares/{shareId}/contributions", share.id)
+                .session(doctorSession)
+                .cookie(doctorCsrf.cookie())
+                .header("X-XSRF-TOKEN", doctorCsrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                    "type", "PRESCRIPTION",
+                    "title", "New prescription",
+                    "content", "Take once daily"
+                ))))
+            .andExpect(status().isOk());
+        MvcResult pending = mvc.perform(get("/api/contributions").session(patientSession))
+            .andExpect(status().isOk())
+            .andReturn();
+        JsonNode pendingItems = json.readTree(pending.getResponse().getContentAsByteArray());
+        String contributionId = pendingItems.get(0).get("id").asText();
+        assertEquals("PENDING", pendingItems.get(0).get("status").asText());
+
+        mvc.perform(post("/api/contributions/{id}/approve", contributionId)
+                .session(patientSession)
+                .cookie(patientCsrf.cookie())
+                .header("X-XSRF-TOKEN", patientCsrf.token()))
+            .andExpect(status().isOk());
+        MvcResult healthRecords = mvc.perform(get("/api/records").session(patientSession))
+            .andExpect(status().isOk())
+            .andReturn();
+        JsonNode approvedRecords = json.readTree(healthRecords.getResponse().getContentAsByteArray());
+        assertEquals("Đơn thuốc", approvedRecords.get(0).get("type").asText());
+
+        share = shares.findById(share.id).orElseThrow();
+        share.allowDoctorNotes = false;
+        shares.save(share);
+        mvc.perform(post("/api/shares/{shareId}/contributions", share.id)
+                .session(doctorSession)
+                .cookie(doctorCsrf.cookie())
+                .header("X-XSRF-TOKEN", doctorCsrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                    "type", "NOTE",
+                    "title", "Expired scope",
+                    "content", "Should not be accepted"
+                ))))
+            .andExpect(status().isForbidden());
+
+        HealthFeaturesController.ReminderInput reminderInput = new HealthFeaturesController.ReminderInput(
+            "MEDICATION", "Private medication", "Dose details",
+            Instant.now().plusSeconds(3600), false);
+        mvc.perform(post("/api/reminders")
+                .session(patientSession)
+                .cookie(patientCsrf.cookie())
+                .header("X-XSRF-TOKEN", patientCsrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(reminderInput)))
+            .andExpect(status().isOk());
+        assertFalse(reminders.findByOwnerOrderByDueAtAsc(PATIENT_EMAIL).get(0).encryptedPayload.contains("Private medication"));
+    }
+
+    @Test
+    void exportIncludesPatientDataAndConsentWithdrawalCanBeReversed() throws Exception {
+        String email = "privacy-export-" + UUID.randomUUID() + "@example.test";
+        Account patient = createAccount(email, AccountRole.PATIENT);
+        patient.consentGivenAt = Instant.now();
+        accounts.save(patient);
+        consentLedger.accept(email);
+
+        String recordId = UUID.randomUUID().toString();
+        records.save(new HealthRecord(recordId, email,
+            crypto.encrypt(json.writeValueAsString(Map.of("title", "Visit", "diagnosis", "Migraine"))),
+            Instant.now()));
+        profiles.save(new PatientProfile(email,
+            crypto.encrypt(json.writeValueAsString(Map.of("bloodType", "O+"))), Instant.now()));
+        byte[] image = {1, 2, 3, 4};
+        String documentId = UUID.randomUUID().toString();
+        documents.save(new HealthDocument(documentId, email, "Scan", "Imaging", "image/jpeg", "scan.jpg",
+            "2026-03-20", "Clinic", "Test diagnosis",
+            crypto.encrypt(Base64.getEncoder().encodeToString(image)), Instant.now()));
+        ShareSession share = createOwnedShare(email);
+
+        Csrf csrf = csrf();
+        MockHttpSession session = login(email, csrf);
+        MvcResult exported = mvc.perform(get("/api/account/export").session(session))
+            .andExpect(status().isOk())
+            .andReturn();
+        if (exported.getRequest().isAsyncStarted()) {
+            exported = mvc.perform(asyncDispatch(exported)).andExpect(status().isOk()).andReturn();
+        }
+        assertEquals("application/zip", exported.getResponse().getContentType());
+        assertTrue(exported.getResponse().getHeader("Cache-Control").contains("no-store"));
+
+        String manifest = null;
+        byte[] documentBytes = null;
+        try (ZipInputStream zip = new ZipInputStream(
+                new ByteArrayInputStream(exported.getResponse().getContentAsByteArray()))) {
+            var entry = zip.getNextEntry();
+            while (entry != null) {
+                ByteArrayOutputStream contents = new ByteArrayOutputStream();
+                zip.transferTo(contents);
+                if ("manifest.json".equals(entry.getName())) {
+                    manifest = contents.toString(java.nio.charset.StandardCharsets.UTF_8);
+                } else if (entry.getName().startsWith("documents/")) {
+                    documentBytes = contents.toByteArray();
+                }
+                zip.closeEntry();
+                entry = zip.getNextEntry();
+            }
+        }
+        assertNotNull(manifest);
+        assertTrue(manifest.contains("Migraine"));
+        assertTrue(manifest.contains("bloodType"));
+        assertTrue(manifest.contains("accessLog"));
+        assertTrue(manifest.contains("policyVersion"));
+        assertTrue(manifest.contains("MediPass xử lý thông tin tài khoản"));
+        assertArrayEquals(image, documentBytes);
+
+        mvc.perform(post("/api/account/consent/withdraw")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token()))
+            .andExpect(status().isOk());
+        assertTrue(shares.findById(share.id).orElseThrow().revoked);
+        mvc.perform(get("/api/records").session(session)).andExpect(status().isForbidden());
+        mvc.perform(get("/api/account/export").session(session)).andExpect(status().isOk());
+
+        mvc.perform(post("/api/account/consent/accept")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token()))
+            .andExpect(status().isOk());
+        mvc.perform(get("/api/records").session(session)).andExpect(status().isOk());
+    }
+
+    @Test
+    void permanentDeletionRemovesOwnedDataAnonymizesAlertsAndKeepsAuditValid() throws Exception {
+        String email = "privacy-delete-" + UUID.randomUUID() + "@example.test";
+        Account patient = createAccount(email, AccountRole.PATIENT);
+        patient.consentGivenAt = Instant.now();
+        accounts.save(patient);
+        records.save(new HealthRecord(UUID.randomUUID().toString(), email,
+            crypto.encrypt("{\"title\":\"Private\"}"), Instant.now()));
+        profiles.save(new PatientProfile(email, crypto.encrypt("{}"), Instant.now()));
+        securityAlerts.record("TEST_EVENT", "LOW", email, "test alert");
+        audit.append(email, email, "TEST_EVENT", "test resource");
+
+        Csrf csrf = csrf();
+        MockHttpSession session = login(email, csrf);
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/account")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token()))
+            .andExpect(status().isNoContent());
+
+        assertFalse(accounts.findByEmailIgnoreCase(email).isPresent());
+        assertTrue(records.findByOwnerOrderByCreatedAtDesc(email).isEmpty());
+        assertFalse(profiles.findById(email).isPresent());
+        assertTrue(audit.listForOwner(email).isEmpty());
+        assertEquals("deleted account", securityAlerts.list().stream()
+            .filter(alert -> "TEST_EVENT".equals(alert.get("category")))
+            .findFirst().orElseThrow().get("source"));
+        String auditState = auditEvents.findAllByOrderBySequenceAsc().stream()
+            .map(event -> event.sequence + ":" + event.actor + ":" + event.previousMac + ":" + event.mac)
+            .collect(java.util.stream.Collectors.joining("\n"));
+        assertEquals(Boolean.TRUE, audit.verify().get("valid"), audit.verify() + "\n" + auditState);
+        assertTrue(auditEvents.count() >= 2);
+        assertFalse(auditEvents.findAllByOrderBySequenceAsc().stream()
+            .anyMatch(event -> email.equals(event.actor) || email.equals(event.subjectOwner)));
+    }
+
+    @Test
+    void securityAlertsAreAdminOnlyAndCanBeAcknowledged() throws Exception {
+        String patientEmail = "alert-patient-" + UUID.randomUUID() + "@example.test";
+        String doctorEmail = "alert-doctor-" + UUID.randomUUID() + "@example.test";
+        String adminEmail = "alert-admin-" + UUID.randomUUID() + "@example.test";
+        createAccount(patientEmail, AccountRole.PATIENT);
+        createAccount(doctorEmail, AccountRole.DOCTOR);
+        createAccount(adminEmail, AccountRole.ADMIN);
+
+        Csrf patientCsrf = csrf();
+        MockHttpSession patientSession = login(patientEmail, patientCsrf);
+        mvc.perform(get("/api/admin/security-alerts").session(patientSession))
+            .andExpect(status().isForbidden());
+
+        Csrf doctorCsrf = csrf();
+        MockHttpSession doctorSession = login(doctorEmail, doctorCsrf);
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(post("/api/shares/scan")
+                    .session(doctorSession)
+                    .cookie(doctorCsrf.cookie())
+                    .header("X-XSRF-TOKEN", doctorCsrf.token())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(json.writeValueAsBytes(Map.of("token", "invalid-" + i))))
+                .andExpect(status().isNotFound());
+        }
+
+        Csrf adminCsrf = csrf();
+        MockHttpSession adminSession = login(adminEmail, adminCsrf);
+        MvcResult response = mvc.perform(get("/api/admin/security-alerts").session(adminSession))
+            .andExpect(status().isOk())
+            .andReturn();
+        JsonNode alerts = json.readTree(response.getResponse().getContentAsByteArray());
+        JsonNode alert = null;
+        for (JsonNode candidate : alerts) {
+            if ("QR_INVALID".equals(candidate.path("category").asText())
+                && doctorEmail.equals(candidate.path("source").asText())) {
+                alert = candidate;
+                break;
+            }
+        }
+        assertNotNull(alert);
+        assertEquals(2, alert.path("occurrences").asInt());
+        long alertId = alert.path("id").asLong();
+        mvc.perform(post("/api/admin/security-alerts/{id}/acknowledge", alertId)
+                .session(adminSession)
+                .cookie(adminCsrf.cookie())
+                .header("X-XSRF-TOKEN", adminCsrf.token()))
+            .andExpect(status().isOk());
+        assertTrue(securityAlerts.list().stream()
+            .filter(item -> alertId == ((Number) item.get("id")).longValue())
+            .findFirst().orElseThrow().get("acknowledged").equals(Boolean.TRUE));
+    }
+
+    @Test
+    void doctorFacilityAndPatientRecordDetailsAreReturnedByTheApi() throws Exception {
+        String patientEmail = "details-patient-" + UUID.randomUUID() + "@example.test";
+        String doctorEmail = "details-doctor-" + UUID.randomUUID() + "@example.test";
+        Account patient = createAccount(patientEmail, AccountRole.PATIENT);
+        patient.consentGivenAt = Instant.now();
+        accounts.save(patient);
+        Account doctor = createAccount(doctorEmail, AccountRole.DOCTOR);
+        doctor.fullName = "Dr. Example";
+        doctor.facilityName = "Central Clinic";
+        accounts.save(doctor);
+
+        Csrf patientCsrf = csrf();
+        MockHttpSession patientSession = login(patientEmail, patientCsrf);
+        MvcResult createdShare = mvc.perform(post("/api/shares")
+                .session(patientSession)
+                .cookie(patientCsrf.cookie())
+                .header("X-XSRF-TOKEN", patientCsrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                    "scopes", List.of("Hồ sơ tóm tắt"),
+                    "durationMinutes", 15,
+                    "allowDoctorNotes", false
+                ))))
+            .andExpect(status().isOk())
+            .andReturn();
+        String token = json.readTree(createdShare.getResponse().getContentAsByteArray()).path("token").asText();
+
+        Csrf doctorCsrf = csrf();
+        MockHttpSession doctorSession = login(doctorEmail, doctorCsrf);
+        MvcResult scanned = mvc.perform(post("/api/shares/scan")
+                .session(doctorSession)
+                .cookie(doctorCsrf.cookie())
+                .header("X-XSRF-TOKEN", doctorCsrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("token", token))))
+            .andExpect(status().isOk())
+            .andReturn();
+        JsonNode scanResult = json.readTree(scanned.getResponse().getContentAsByteArray());
+        assertEquals("Dr. Example", scanResult.path("doctorName").asText());
+        assertEquals("Central Clinic", scanResult.path("doctorFacility").asText());
+
+        MvcResult patientShares = mvc.perform(get("/api/shares").session(patientSession))
+            .andExpect(status().isOk())
+            .andReturn();
+        JsonNode shareView = json.readTree(patientShares.getResponse().getContentAsByteArray()).get(0);
+        assertEquals("Dr. Example", shareView.path("doctorName").asText());
+        assertEquals("Central Clinic", shareView.path("doctorFacility").asText());
+
+        mvc.perform(post("/api/records")
+                .session(patientSession)
+                .cookie(patientCsrf.cookie())
+                .header("X-XSRF-TOKEN", patientCsrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                    "title", "Annual checkup",
+                    "type", "Khám tổng quát",
+                    "date", "2026-03-20",
+                    "place", "Central Clinic",
+                    "diagnosis", "No concerns"
+                ))))
+            .andExpect(status().isOk());
+        JsonNode record = json.readTree(mvc.perform(get("/api/records").session(patientSession))
+            .andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsByteArray()).get(0);
+        assertEquals("2026-03-20", record.path("date").asText());
+        assertEquals("Central Clinic", record.path("place").asText());
+        assertEquals("No concerns", record.path("diagnosis").asText());
+    }
+
+    @Test
+    void keystoreDeviceProofIsRequiredForDeviceSignalsAndRootReportsCreateAlerts() throws Exception {
+        String email = "trusted-device-" + UUID.randomUUID() + "@example.test";
+        createAccount(email, AccountRole.PATIENT);
+        Csrf csrf = csrf();
+        MockHttpSession session = login(email, csrf);
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(256);
+        KeyPair keyPair = generator.generateKeyPair();
+        String deviceId = UUID.randomUUID().toString();
+        String publicKey = Base64.getEncoder().encodeToString(keyPair.getPublic().getEncoded());
+
+        mvc.perform(post("/api/devices/register")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                    "deviceId", deviceId,
+                    "label", "Test Android",
+                    "publicKey", publicKey
+                ))))
+            .andExpect(status().isOk());
+
+        String timestamp = Long.toString(System.currentTimeMillis());
+        String payload = "POST|/api/devices/signals|" + timestamp + "|" + deviceId;
+        Signature signer = Signature.getInstance("SHA256withECDSA");
+        signer.initSign(keyPair.getPrivate());
+        signer.update(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String signed = Base64.getEncoder().encodeToString(signer.sign());
+
+        mvc.perform(post("/api/devices/signals")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .header("X-MediPass-Device-ID", deviceId)
+                .header("X-MediPass-Device-Time", timestamp)
+                .header("X-MediPass-Device-Signature", signed)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("rootIndicators", true, "emulator", false))))
+            .andExpect(status().isOk());
+
+        TrustedDevice device = trustedDevices.findByOwnerAndId(email, deviceId).orElseThrow();
+        assertEquals("Test Android", device.label);
+        assertTrue(securityAlerts.list().stream().anyMatch(alert ->
+            "ROOT_INDICATORS".equals(alert.get("category")) && email.equals(alert.get("source"))));
+
+        mvc.perform(post("/api/devices/signals")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .header("X-MediPass-Device-ID", deviceId)
+                .header("X-MediPass-Device-Time", timestamp)
+                .header("X-MediPass-Device-Signature", "invalid")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("rootIndicators", false, "emulator", false))))
+            .andExpect(status().isForbidden());
+
+        String overflowTimestamp = Long.toString(Long.MIN_VALUE + System.currentTimeMillis());
+        signer.initSign(keyPair.getPrivate());
+        signer.update(("POST|/api/devices/signals|" + overflowTimestamp + "|" + deviceId)
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String overflowSignature = Base64.getEncoder().encodeToString(signer.sign());
+        mvc.perform(post("/api/devices/signals")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .header("X-MediPass-Device-ID", deviceId)
+                .header("X-MediPass-Device-Time", overflowTimestamp)
+                .header("X-MediPass-Device-Signature", overflowSignature)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("rootIndicators", false, "emulator", false))))
+            .andExpect(status().isForbidden());
+        assertTrue(securityAlerts.list().stream().anyMatch(alert ->
+            "DEVICE_SIGNATURE_INVALID".equals(alert.get("category")) && email.equals(alert.get("source"))));
+    }
+
+    private Account createAccount(String email, AccountRole role) {
+        Account account = new Account();
+        account.email = email;
+        account.passwordHash = passwords.encode(PASSWORD);
+        account.fullName = role.name();
+        account.role = role;
+        account.status = AccountStatus.ACTIVE;
+        account.createdAt = Instant.now();
+        account.updatedAt = account.createdAt;
+        return accounts.save(account);
+    }
+
+    private ShareSession createOwnedShare(String owner) throws Exception {
+        ShareSession share = new ShareSession();
+        share.id = UUID.randomUUID().toString();
+        share.owner = owner;
+        share.tokenHash = crypto.sha256(share.id);
+        share.encryptedScope = crypto.encrypt(json.writeValueAsString(List.of("Hồ sơ tóm tắt")));
+        share.expiresAt = Instant.now().plusSeconds(600);
+        share.qrExpiresAt = share.expiresAt;
+        share.consumed = false;
+        share.requested = false;
+        share.approved = false;
+        share.revoked = false;
+        share.allowDoctorNotes = false;
+        share.createdAt = Instant.now();
+        return shares.save(share);
+    }
+
+    private ShareSession createApprovedShare(String documentId) throws Exception {
+        ShareSession share = new ShareSession();
+        share.id = UUID.randomUUID().toString();
+        share.owner = PATIENT_EMAIL;
+        share.doctor = DOCTOR_EMAIL;
+        share.tokenHash = crypto.sha256(documentId);
+        share.encryptedScope = crypto.encrypt(json.writeValueAsString(List.of("Hồ sơ tóm tắt", "Xét nghiệm")));
+        share.expiresAt = Instant.now().plusSeconds(600);
+        share.qrExpiresAt = share.expiresAt;
+        share.consumed = true;
+        share.requested = true;
+        share.approved = true;
+        share.revoked = false;
+        share.allowDoctorNotes = true;
+        share.createdAt = Instant.now();
+        return shares.save(share);
+    }
+
+    private Csrf csrf() throws Exception {
+        MvcResult result = mvc.perform(get("/api/auth/csrf")).andExpect(status().isOk()).andReturn();
+        JsonNode body = json.readTree(result.getResponse().getContentAsByteArray());
+        Cookie cookie = result.getResponse().getCookie("XSRF-TOKEN");
+        assertNotNull(cookie);
+        return new Csrf(body.get("token").asText(), cookie);
+    }
+
+    private MockHttpSession login(String email, Csrf csrf) throws Exception {
+        MockHttpServletRequestBuilder request = post("/api/auth/login")
+            .param("username", email)
+            .param("password", PASSWORD)
+            .cookie(csrf.cookie())
+            .header("X-XSRF-TOKEN", csrf.token());
+        MvcResult result = mvc.perform(request).andExpect(status().isOk()).andReturn();
+        return (MockHttpSession) result.getRequest().getSession(false);
+    }
+
+    private record Csrf(String token, Cookie cookie) {}
+}
