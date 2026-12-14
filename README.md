@@ -54,7 +54,8 @@ Không ghi thông tin SMTP, mật khẩu admin hoặc khóa vào source control.
 - Hồ sơ và phạm vi chia sẻ mã hóa AES-256-GCM ở tầng ứng dụng; IV ngẫu nhiên mới cho từng bản mã.
 - Hồ sơ tóm tắt (nhóm máu, dị ứng, bệnh nền, thuốc đang dùng và liên hệ khẩn cấp) được mã hóa trước khi lưu.
 - Ảnh chụp JPEG/PNG tối đa 5 MB được mã hóa trên thiết bị, có thể ghi ngày khám, cơ sở và chẩn đoán, rồi đồng bộ nền bằng WorkManager khi có mạng; lỗi mạng/server được thử lại. Bản ghi cục bộ được gắn với tài khoản, và worker đối chiếu phiên hiện tại trước khi upload để tránh đồng bộ nhầm khi đổi tài khoản. Sau nâng cấp, bản ghi cũ chưa có chủ sở hữu bị ẩn; bệnh nhân có thể gắn chúng với tài khoản hiện tại sau khi xác nhận. Bác sĩ chỉ lấy được nội dung ảnh qua phiên đã duyệt, còn hiệu lực và có phạm vi phù hợp.
-- Nhắc thuốc/tái khám được lưu phía server với nội dung mã hóa. Android lên lịch thông báo cục bộ; thông báo không hiện tên thuốc hay chi tiết sức khỏe trên màn hình khóa. Thời điểm hiển thị phụ thuộc cơ chế lập lịch tiết kiệm pin của Android.
+- Đơn thuốc và kết quả xét nghiệm có payload cấu trúc, được mã hóa cùng hồ sơ sức khỏe. Ảnh tài liệu đồng bộ có thể được chủ sở hữu xem lại; bác sĩ vẫn chỉ lấy được ảnh qua phiên chia sẻ hợp lệ.
+- Nhắc thuốc hỗ trợ tối đa 6 giờ/ngày, ngày lặp và khoảng ngày; nhật ký liều lưu trạng thái đã uống/hoãn/bỏ qua/quên. Lịch tái khám có cơ sở, bác sĩ, mục đích và chuẩn bị; Android đặt thông báo trước 1 ngày, 2 giờ và đúng giờ bằng WorkManager. Thông báo không hiện tên thuốc hay chi tiết sức khỏe trên màn hình khóa; thời điểm có thể trễ theo cơ chế tiết kiệm pin Android.
 - Bác sĩ có thể gửi ghi chú hoặc đơn thuốc khi bệnh nhân bật quyền đó trong phiên chia sẻ. Nội dung được mã hóa và chỉ xuất hiện trong hồ sơ sau khi bệnh nhân duyệt.
 - QR chứa token ngẫu nhiên 256-bit, chỉ có hiệu lực 5 phút và chỉ dùng một lần. Database lưu SHA-256 của token. Bác sĩ không đọc hồ sơ trước khi bệnh nhân duyệt; thu hồi/hết hạn được kiểm tra lại ở mỗi request đọc.
 - Bác sĩ khai báo cơ sở khám khi đăng ký; yêu cầu chia sẻ hiển thị tên và cơ sở khám. Hồ sơ khám lưu ngày, cơ sở khám và chẩn đoán; app hỗ trợ lọc hồ sơ theo loại và thời gian.
@@ -121,9 +122,11 @@ Chạy lệnh tạo khóa một lần rồi lưu chúng an toàn ngoài reposito
 ## API chính
 
 - `GET /api/health`, `GET /api/auth/csrf`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`
-- `GET|POST /api/records`, `DELETE /api/records/{id}` (bệnh nhân)
-- `GET|PUT /api/profile`, `GET|POST|DELETE /api/documents` (bệnh nhân; ảnh giới hạn JPEG/PNG 5 MB)
-- `GET|POST|DELETE /api/reminders`, `GET /api/contributions` (bệnh nhân)
+- `GET|POST /api/records`, `PUT|DELETE /api/records/{id}` (bệnh nhân; cập nhật dùng version để tránh ghi đè)
+- `POST /api/prescriptions`, `POST /api/lab-results` (bệnh nhân; dữ liệu cấu trúc được mã hóa trong hồ sơ)
+- `GET|PUT /api/profile`, `GET|POST|DELETE /api/documents`, `GET /api/documents/{id}/content` (bệnh nhân; ảnh giới hạn JPEG/PNG 5 MB)
+- `GET|POST|DELETE /api/reminders`, `GET /api/dose-logs`, `POST /api/dose-logs/{id}/taken|skip|snooze`, `GET /api/contributions` (bệnh nhân)
+- `GET|POST /api/appointments`, `PUT /api/appointments/{id}/status`, `DELETE /api/appointments/{id}` (bệnh nhân)
 - `POST /api/shares`, `POST /api/shares/scan`, `GET /api/shares`, `POST /api/shares/{id}/approve|deny|revoke`
 - `GET /api/shares/doctor`, `GET /api/shares/{id}/records` (bác sĩ, phiên hợp lệ)
 - `GET /api/shares/{id}/profile`, `GET /api/shares/{id}/documents`, `GET /api/shares/{id}/documents/{documentId}/content` (bác sĩ, phạm vi phiên hợp lệ)

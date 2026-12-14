@@ -41,6 +41,62 @@ data class RecordInput(
     val place: String,
     val diagnosis: String
 )
+data class RecordUpdateInput(
+    val title: String,
+    val type: String,
+    val date: String,
+    val place: String,
+    val diagnosis: String,
+    val version: Long
+)
+data class MedicationItemInput(
+    val name: String,
+    val activeIngredient: String,
+    val strength: String,
+    val form: String,
+    val doseAmount: Double,
+    val doseUnit: String,
+    val timesPerDay: Int,
+    val durationDays: Int,
+    val instructions: String
+)
+data class PrescriptionInput(
+    val title: String,
+    val date: String,
+    val place: String,
+    val diagnosis: String,
+    val prescriber: String,
+    val medications: List<MedicationItemInput>
+)
+data class MedicationItem(
+    val name: String,
+    val activeIngredient: String = "",
+    val strength: String = "",
+    val form: String = "",
+    val doseAmount: Double = 0.0,
+    val doseUnit: String = "",
+    val timesPerDay: Int = 0,
+    val durationDays: Int = 0,
+    val instructions: String = ""
+)
+data class LabResultInput(
+    val title: String,
+    val sampleDate: String,
+    val facilityName: String,
+    val testName: String,
+    val value: Double,
+    val unit: String,
+    val referenceLow: Double?,
+    val referenceHigh: Double?
+)
+data class LabResult(
+    val testName: String,
+    val value: Double,
+    val unit: String,
+    val referenceLow: Double? = null,
+    val referenceHigh: Double? = null,
+    val flag: String = "UNKNOWN"
+)
 data class ApiRecord(
     val id: String,
     val title: String,
@@ -48,7 +104,12 @@ data class ApiRecord(
     val date: String? = null,
     val place: String? = null,
     val diagnosis: String? = null,
-    val content: String? = null
+    val content: String? = null,
+    val version: Long = 0,
+    val editable: Boolean = true,
+    val prescriber: String? = null,
+    val medications: List<MedicationItem> = emptyList(),
+    val labResult: LabResult? = null
 )
 data class ShareInput(
     val scopes: List<String>,
@@ -143,15 +204,56 @@ data class Reminder(
     val title: String,
     val details: String = "",
     val dueAt: String,
-    val repeatDaily: Boolean = false
+    val repeatDaily: Boolean = false,
+    val times: List<String> = emptyList(),
+    val daysOfWeek: List<Int> = emptyList(),
+    val startDate: String = "",
+    val endDate: String = "",
+    val timeZone: String = "UTC"
 )
 data class ReminderInput(
     val type: String,
     val title: String,
     val details: String,
     val dueAt: String,
-    val repeatDaily: Boolean
+    val repeatDaily: Boolean,
+    val times: List<String> = emptyList(),
+    val daysOfWeek: List<Int> = emptyList(),
+    val startDate: String = "",
+    val endDate: String = "",
+    val timeZone: String = "UTC"
 )
+data class DoseLog(
+    val id: String,
+    val reminderId: String,
+    val title: String,
+    val scheduledAt: String,
+    val status: String,
+    val snoozeCount: Int = 0,
+    val snoozedUntil: String? = null
+)
+data class SnoozeInput(val minutes: Int)
+data class Appointment(
+    val id: String,
+    val title: String,
+    val facilityName: String,
+    val doctorName: String = "",
+    val department: String = "",
+    val purpose: String = "",
+    val preparation: String = "",
+    val startsAt: String,
+    val status: String
+)
+data class AppointmentInput(
+    val title: String,
+    val startsAt: String,
+    val facilityName: String,
+    val doctorName: String = "",
+    val department: String = "",
+    val purpose: String = "",
+    val preparation: String = ""
+)
+data class AppointmentStatusInput(val status: String)
 data class DoctorContribution(
     val id: String,
     val shareId: String,
@@ -296,6 +398,25 @@ interface MediPassApi {
     @POST("api/records")
     suspend fun createRecord(@Header("X-XSRF-TOKEN") csrf: String, @Body record: RecordInput): ApiRecord
 
+    @PUT("api/records/{id}")
+    suspend fun updateRecord(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Path("id") id: String,
+        @Body record: RecordUpdateInput
+    ): ApiRecord
+
+    @POST("api/prescriptions")
+    suspend fun createPrescription(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Body prescription: PrescriptionInput
+    ): ApiRecord
+
+    @POST("api/lab-results")
+    suspend fun createLabResult(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Body result: LabResultInput
+    ): ApiRecord
+
     @GET("api/activity")
     suspend fun activity(): List<AccessEvent>
 
@@ -307,6 +428,10 @@ interface MediPassApi {
 
     @GET("api/documents")
     suspend fun documents(): List<HealthDocument>
+
+    @Streaming
+    @GET("api/documents/{id}/content")
+    suspend fun patientDocumentContent(@Path("id") id: String): Response<ResponseBody>
 
     @Multipart
     @POST("api/documents")
@@ -342,6 +467,41 @@ interface MediPassApi {
 
     @DELETE("api/reminders/{id}")
     suspend fun deleteReminder(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String)
+
+    @GET("api/dose-logs")
+    suspend fun doseLogs(@retrofit2.http.Query("date") date: String): List<DoseLog>
+
+    @POST("api/dose-logs/{id}/taken")
+    suspend fun markDoseTaken(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String): DoseLog
+
+    @POST("api/dose-logs/{id}/skip")
+    suspend fun skipDose(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String): DoseLog
+
+    @POST("api/dose-logs/{id}/snooze")
+    suspend fun snoozeDose(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Path("id") id: String,
+        @Body input: SnoozeInput
+    ): DoseLog
+
+    @GET("api/appointments")
+    suspend fun appointments(): List<Appointment>
+
+    @POST("api/appointments")
+    suspend fun createAppointment(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Body appointment: AppointmentInput
+    ): Appointment
+
+    @PUT("api/appointments/{id}/status")
+    suspend fun updateAppointmentStatus(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Path("id") id: String,
+        @Body input: AppointmentStatusInput
+    ): Appointment
+
+    @DELETE("api/appointments/{id}")
+    suspend fun deleteAppointment(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String)
 
     @GET("api/contributions")
     suspend fun contributions(): List<DoctorContribution>

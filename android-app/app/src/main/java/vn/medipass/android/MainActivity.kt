@@ -86,6 +86,24 @@ import android.provider.OpenableColumns
 class MainActivity : FragmentActivity() {
     private val app: MediPassApplication get() = application as MediPassApplication
     private val api: MediPassApi get() = app.api
+    private val recordEditor by lazy {
+        HealthRecordEditor(
+            this,
+            api,
+            { loading, action -> runApiAction(loading, action) },
+            { showPatient() },
+            ::message
+        )
+    }
+    private val scheduleUi by lazy {
+        HealthScheduleUi(
+            this,
+            api,
+            { loading, action -> runApiAction(loading, action) },
+            { showPatient() },
+            ::message
+        )
+    }
     private lateinit var page: LinearLayout
     private var currentUser: CurrentUser? = null
     private var selectedLicenseUri: Uri? = null
@@ -378,10 +396,13 @@ class MainActivity : FragmentActivity() {
         liveUpdates?.cancel()
         page = newPage()
         addHeader(page, "Bệnh nhân")
-        page.addView(actionButton("Thêm hồ sơ hoặc đơn thuốc", true) { addRecordDialog() })
+        page.addView(actionButton("Thêm hồ sơ", true) { addRecordDialog() })
+        page.addView(actionButton("Thêm đơn thuốc có cấu trúc", false) { recordEditor.addPrescription() })
+        page.addView(actionButton("Thêm kết quả xét nghiệm", false) { recordEditor.addLabResult() })
         page.addView(actionButton("Hồ sơ tóm tắt", false) { openProfileEditor() })
         page.addView(actionButton("Nhật ký truy cập", false) { showActivityDialog() })
         page.addView(actionButton("Thêm nhắc thuốc / tái khám", false) { addReminderDialog() })
+        page.addView(actionButton("Thêm lịch hẹn tái khám", false) { scheduleUi.addAppointmentDialog() })
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             page.addView(actionButton("Bật thông báo lời nhắc", false) {
@@ -413,6 +434,9 @@ class MainActivity : FragmentActivity() {
         page.addView(remoteContainer)
         val documentsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         page.addView(documentsContainer)
+        page.addView(label("Hôm nay", 18, true))
+        val todayContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(todayContainer)
         page.addView(label("Nhắc thuốc và tái khám", 18, true))
         val remindersContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         page.addView(remindersContainer)
@@ -509,9 +533,10 @@ class MainActivity : FragmentActivity() {
                 val reminders = api.reminders()
                 reminders.forEach { reminder ->
                     ReminderScheduler.schedule(this@MainActivity, reminder)
-                    remindersContainer.addView(reminderCard(reminder))
+                    remindersContainer.addView(scheduleUi.reminderCard(reminder))
                 }
                 if (reminders.isEmpty()) remindersContainer.addView(label("Chưa có lời nhắc.", 13))
+                scheduleUi.loadToday(todayContainer)
                 val contributions = api.contributions()
                 contributions.forEach { contributionsContainer.addView(contributionCard(it)) }
                 if (contributions.isEmpty()) contributionsContainer.addView(label("Chưa có nội dung bác sĩ gửi.", 13))
@@ -1828,95 +1853,11 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun addReminderDialog() {
-        val types = arrayOf("Nhắc uống thuốc", "Nhắc tái khám")
-        val type = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, types)
-        }
-        val title = EditText(this).apply { hint = "Tên thuốc hoặc nội dung nhắc" }
-        val details = EditText(this).apply { hint = "Liều dùng / ghi chú (không bắt buộc)" }
-        val repeatDaily = CheckBox(this).apply { text = "Lặp lại hằng ngày" }
-        val due = Calendar.getInstance().apply { add(Calendar.HOUR_OF_DAY, 1) }
-        val dueButton = Button(this).apply { text = reminderTimeText(due.timeInMillis) }
-        dueButton.setOnClickListener {
-            DatePickerDialog(
-                this,
-                { _, year, month, day ->
-                    due.set(year, month, day)
-                    TimePickerDialog(
-                        this,
-                        { _, hour, minute ->
-                            due.set(Calendar.HOUR_OF_DAY, hour)
-                            due.set(Calendar.MINUTE, minute)
-                            due.set(Calendar.SECOND, 0)
-                            dueButton.text = reminderTimeText(due.timeInMillis)
-                        },
-                        due.get(Calendar.HOUR_OF_DAY),
-                        due.get(Calendar.MINUTE),
-                        true
-                    ).show()
-                },
-                due.get(Calendar.YEAR),
-                due.get(Calendar.MONTH),
-                due.get(Calendar.DAY_OF_MONTH)
-            ).show()
-        }
-        val form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(20)
-            addView(type)
-            addView(title, fieldLayout())
-            addView(details, fieldLayout())
-            addView(dueButton)
-            addView(repeatDaily)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Tạo lời nhắc")
-            .setView(form)
-            .setNegativeButton("Hủy", null)
-            .setPositiveButton("Lưu") { _, _ ->
-                if (title.text.isBlank()) {
-                    message("Nhập tên thuốc hoặc nội dung nhắc.")
-                    return@setPositiveButton
-                }
-                val reminderType = if (type.selectedItemPosition == 0) "MEDICATION" else "FOLLOW_UP"
-                lifecycleScope.launch {
-                    runApiAction("Đang lưu lời nhắc…") {
-                        val reminder = api.createReminder(
-                            api.csrf().token,
-                            ReminderInput(
-                                reminderType,
-                                title.text.toString().trim(),
-                                details.text.toString().trim(),
-                                Instant.ofEpochMilli(due.timeInMillis).toString(),
-                                repeatDaily.isChecked
-                            )
-                        )
-                        ReminderScheduler.schedule(this@MainActivity, reminder)
-                        showPatient()
-                    }
-                }
-            }
-            .show()
+        scheduleUi.addReminderDialog()
     }
 
     private fun reminderCard(reminder: Reminder): View =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(12)
-            setBackgroundColor(Color.WHITE)
-            addView(label("${reminder.title} · ${reminderTimeText(reminder.dueAt)}", 14, true))
-            addView(label("${if (reminder.type == "MEDICATION") "Uống thuốc" else "Tái khám"} · " +
-                "${if (reminder.repeatDaily) "hằng ngày" else "một lần"}\n${reminder.details}", 12))
-            addView(actionButton("Xóa lời nhắc", false) {
-                lifecycleScope.launch {
-                    runApiAction("Đang xóa lời nhắc…") {
-                        api.deleteReminder(api.csrf().token, reminder.id)
-                        ReminderScheduler.cancel(this@MainActivity, reminder.id)
-                        showPatient()
-                    }
-                }
-            })
-        }
+        scheduleUi.reminderCard(reminder)
 
     private fun contributionCard(contribution: DoctorContribution): View =
         LinearLayout(this).apply {
@@ -1955,9 +1896,18 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun documentCard(document: HealthDocument): View =
-        label("${document.title} · ${document.type} · đã đồng bộ", 13, true).apply {
-            setPadding(12)
-            setBackgroundColor(Color.WHITE)
+        actionButton("${document.title} · ${document.type} · Mở ảnh", false) {
+            lifecycleScope.launch {
+                runApiAction("Đang tải ảnh hồ sơ…") {
+                    val response = api.patientDocumentContent(document.id)
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException("Không tải được ảnh hồ sơ (HTTP ${response.code()}).")
+                    }
+                    val bytes = response.body()?.bytes()
+                        ?: throw IllegalStateException("Ảnh hồ sơ rỗng.")
+                    showDocumentImage(document.title, bytes)
+                }
+            }
         }
 
     private suspend fun showSharedHealth(session: ShareSession) {
@@ -2135,68 +2085,7 @@ class MainActivity : FragmentActivity() {
             .withZone(java.time.ZoneId.systemDefault()).format(Instant.ofEpochMilli(value))
 
     private fun addRecordDialog() {
-        val title = EditText(this).apply { hint = "Tên hồ sơ" }
-        val types = arrayOf("Đơn thuốc", "Xét nghiệm", "Lần khám", "Tài liệu", "Ghi chú")
-        val type = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, types)
-        }
-        val place = EditText(this).apply { hint = "Cơ sở khám" }
-        val diagnosis = EditText(this).apply { hint = "Chẩn đoán / ghi chú khám" }
-        val visitDate = Calendar.getInstance()
-        val dateButton = Button(this).apply { text = "Ngày khám: ${visitDate.get(Calendar.DAY_OF_MONTH)}/${visitDate.get(Calendar.MONTH) + 1}/${visitDate.get(Calendar.YEAR)}" }
-        dateButton.setOnClickListener {
-            DatePickerDialog(
-                this,
-                { _, year, month, day ->
-                    visitDate.set(year, month, day)
-                    dateButton.text = "Ngày khám: $day/${month + 1}/$year"
-                },
-                visitDate.get(Calendar.YEAR),
-                visitDate.get(Calendar.MONTH),
-                visitDate.get(Calendar.DAY_OF_MONTH)
-            ).show()
-        }
-        val form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(20)
-            addView(title)
-            addView(type)
-            addView(dateButton)
-            addView(place)
-            addView(diagnosis)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Thêm hồ sơ")
-            .setView(form)
-            .setNegativeButton("Hủy", null)
-            .setPositiveButton("Lưu") { _, _ ->
-                val recordTitle = title.text.toString().trim()
-                if (recordTitle.isBlank() || place.text.isBlank()) {
-                    message("Nhập tên hồ sơ và cơ sở khám.")
-                } else {
-                    lifecycleScope.launch {
-                        runApiAction("Đang lưu hồ sơ…") {
-                            val date = LocalDate.of(
-                                visitDate.get(Calendar.YEAR),
-                                visitDate.get(Calendar.MONTH) + 1,
-                                visitDate.get(Calendar.DAY_OF_MONTH)
-                            )
-                            api.createRecord(
-                                api.csrf().token,
-                                vn.medipass.android.api.RecordInput(
-                                    recordTitle,
-                                    type.selectedItem.toString(),
-                                    date.toString(),
-                                    place.text.toString().trim(),
-                                    diagnosis.text.toString().trim()
-                                )
-                            )
-                            showPatient()
-                        }
-                    }
-                }
-            }
-            .show()
+        recordEditor.addGenericRecord()
     }
 
     private fun recordCard(record: HealthRecordEntity): View =
@@ -2211,15 +2100,68 @@ class MainActivity : FragmentActivity() {
         ).apply {
             setPadding(12)
             setBackgroundColor(Color.WHITE)
+            if (!record.encryptedFilePath.isNullOrBlank()) {
+                setOnClickListener {
+                    lifecycleScope.launch {
+                        runApiAction("Đang mở ảnh đã mã hóa…") {
+                            val bytes = withContext(Dispatchers.IO) {
+                                app.vault.decryptDocument(record.encryptedFilePath!!)
+                            }
+                            showDocumentImage(record.title, bytes)
+                        }
+                    }
+                }
+            }
         }
 
     private fun recordCard(record: ApiRecord): View =
-        label("${record.title} · ${record.type}\n${record.date.orEmpty()} · ${record.place.orEmpty()}" +
-            (record.diagnosis?.takeIf { it.isNotBlank() }?.let { "\nChẩn đoán: $it" } ?: "") +
-            (record.content?.let { "\n$it" } ?: ""), 13, true).apply {
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(12)
             setBackgroundColor(Color.WHITE)
+            val medicationText = record.medications.joinToString("\n") {
+                "${it.name} ${it.strength} · ${it.doseAmount} ${it.doseUnit} · " +
+                    "${it.timesPerDay} lần/ngày × ${it.durationDays} ngày"
+            }
+            val lab = record.labResult?.let {
+                "\n${it.testName}: ${it.value} ${it.unit} · ${when (it.flag) {
+                    "LOW" -> "Thấp"
+                    "HIGH" -> "Cao"
+                    "NORMAL" -> "Bình thường"
+                    else -> "Chưa có ngưỡng"
+                }}"
+            }.orEmpty()
+            addView(label(
+                "${record.title} · ${record.type}\n${record.date.orEmpty()} · ${record.place.orEmpty()}" +
+                    (record.diagnosis?.takeIf { it.isNotBlank() }?.let { "\nChẩn đoán: $it" } ?: "") +
+                    (record.prescriber?.let { "\nNgười kê: $it" } ?: "") +
+                    (medicationText.takeIf { it.isNotBlank() }?.let { "\n$it" } ?: "") +
+                    lab +
+                    (record.content?.let { "\n$it" } ?: ""),
+                13,
+                true
+            ))
+            if (record.editable) {
+                addView(actionButton("Sửa hồ sơ", false) { recordEditor.editRecord(record) })
+            }
         }
+
+    private fun showDocumentImage(title: String, bytes: ByteArray) {
+        try {
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: throw IllegalStateException("Không đọc được ảnh hồ sơ.")
+            AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(ImageView(this).apply {
+                    setImageBitmap(bitmap)
+                    adjustViewBounds = true
+                })
+                .setPositiveButton("Đóng", null)
+                .show()
+        } finally {
+            bytes.fill(0)
+        }
+    }
 
     private fun showRecordsDialog(title: String, records: List<ApiRecord>) {
         val text = records.joinToString("\n\n") {

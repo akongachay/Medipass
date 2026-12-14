@@ -12,6 +12,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
 class ReminderNotificationWorker(context: Context, parameters: WorkerParameters) : Worker(context, parameters) {
     override fun doWork(): Result {
@@ -26,6 +29,25 @@ class ReminderNotificationWorker(context: Context, parameters: WorkerParameters)
         if (type.isNullOrBlank()) {
             return Result.failure()
         }
+        if (inputData.getBoolean(ReminderScheduler.KEY_REPEAT, false)) {
+            val zone = runCatching {
+                ZoneId.of(inputData.getString(ReminderScheduler.KEY_TIME_ZONE) ?: ZoneId.systemDefault().id)
+            }.getOrElse {
+                Log.e(TAG, "Invalid reminder time zone.", it)
+                return Result.failure()
+            }
+            val today = Instant.now().atZone(zone).toLocalDate()
+            val start = inputData.getString(ReminderScheduler.KEY_START_DATE)?.let {
+                runCatching { LocalDate.parse(it) }.getOrNull()
+            }
+            val end = inputData.getString(ReminderScheduler.KEY_END_DATE)?.let {
+                runCatching { LocalDate.parse(it) }.getOrNull()
+            }
+            if (start != null && today.isBefore(start)) return Result.success()
+            if (end != null && today.isAfter(end)) return Result.failure()
+            val selectedDays = inputData.getIntArray(ReminderScheduler.KEY_DAYS_OF_WEEK)?.toSet().orEmpty()
+            if (selectedDays.isNotEmpty() && today.dayOfWeek.value !in selectedDays) return Result.success()
+        }
         val channelManager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             channelManager.createNotificationChannel(
@@ -33,7 +55,11 @@ class ReminderNotificationWorker(context: Context, parameters: WorkerParameters)
             )
         }
 
-        val heading = if (type == "MEDICATION") "Đến giờ uống thuốc" else "Đến lịch tái khám"
+        val heading = when (type) {
+            "MEDICATION" -> "Đến giờ uống thuốc"
+            "APPOINTMENT" -> "Sắp đến lịch tái khám"
+            else -> "Đến lịch tái khám"
+        }
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(heading)

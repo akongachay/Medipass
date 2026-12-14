@@ -71,6 +71,8 @@ class HealthFeaturesIntegrationTest {
     @Autowired
     HealthReminderRepository reminders;
     @Autowired
+    HealthAppointmentRepository appointments;
+    @Autowired
     ShareSessionRepository shares;
     @Autowired
     HealthRecordRepository records;
@@ -219,6 +221,205 @@ class HealthFeaturesIntegrationTest {
                 .andExpect(status().isOk());
         assertFalse(reminders.findByOwnerOrderByDueAtAsc(PATIENT_EMAIL).get(0).encryptedPayload
                 .contains("Private medication"));
+    }
+
+    @Test
+    void patientCanReadSyncedImagesUpdateRecordsAndStoreStructuredHealthData() throws Exception {
+        String email = "structured-health-" + UUID.randomUUID() + "@example.test";
+        Account patient = createAccount(email, AccountRole.PATIENT);
+        patient.consentGivenAt = Instant.now();
+        accounts.save(patient);
+        Csrf csrf = csrf();
+        MockHttpSession session = login(email, csrf);
+
+        byte[] image = { (byte) 0xff, (byte) 0xd8, (byte) 0xff, 0x01 };
+        byte[] expectedImage = image.clone();
+        String documentId = UUID.randomUUID().toString();
+        mvc.perform(multipart("/api/documents")
+                .file(new MockMultipartFile("file", "scan.jpg", "image/jpeg", image))
+                .param("title", "Kết quả khám")
+                .param("type", "Xét nghiệm")
+                .param("clientId", documentId)
+                .param("visitDate", "2026-12-14")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token()))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/documents/{id}/content", documentId).session(session))
+                .andExpect(status().isOk())
+                .andExpect(result -> assertArrayEquals(expectedImage, result.getResponse().getContentAsByteArray()));
+
+        MvcResult createdRecord = mvc.perform(post("/api/records")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                        "title", "Lần khám",
+                        "type", "Lần khám",
+                        "date", "2026-12-14",
+                        "place", "Phòng khám A",
+                        "diagnosis", "Khám ban đầu"))))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode record = json.readTree(createdRecord.getResponse().getContentAsByteArray());
+        String recordId = record.path("id").asText();
+        long version = record.path("version").asLong();
+        MvcResult updatedRecord = mvc.perform(put("/api/records/{id}", recordId)
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                        "title", "Lần khám đã sửa",
+                        "type", "Lần khám",
+                        "date", "2026-12-14",
+                        "place", "Phòng khám B",
+                        "diagnosis", "Đã cập nhật",
+                        "version", version))))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode updatedJson = json.readTree(updatedRecord.getResponse().getContentAsByteArray());
+        assertEquals("Lần khám đã sửa", updatedJson.path("title").asText());
+        assertTrue(updatedJson.path("version").asLong() > version);
+        mvc.perform(put("/api/records/{id}", recordId)
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                        "title", "Ghi đè cũ",
+                        "type", "Lần khám",
+                        "date", "2026-12-14",
+                        "place", "Phòng khám B",
+                        "diagnosis", "",
+                        "version", version))))
+                .andExpect(status().isConflict());
+
+        MvcResult prescriptionResponse = mvc.perform(post("/api/prescriptions")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                        "title", "Đơn thuốc",
+                        "date", "2026-12-14",
+                        "place", "Phòng khám B",
+                        "diagnosis", "Viêm họng",
+                        "prescriber", "Bác sĩ A",
+                        "medications", List.of(Map.of(
+                                "name", "Thuốc A",
+                                "activeIngredient", "Hoạt chất A",
+                                "strength", "500 mg",
+                                "form", "Viên",
+                                "doseAmount", 1,
+                                "doseUnit", "viên",
+                                "timesPerDay", 2,
+                                "durationDays", 5,
+                                "instructions", "Sau ăn"))))))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode prescription = json.readTree(prescriptionResponse.getResponse().getContentAsByteArray());
+        assertEquals("Thuốc A", prescription.path("medications").get(0).path("name").asText());
+        HealthRecord prescriptionRecord = records.findById(prescription.path("id").asText()).orElseThrow();
+        assertFalse(prescriptionRecord.encryptedPayload.contains("Thuốc A"));
+
+        MvcResult labResponse = mvc.perform(post("/api/lab-results")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                        "title", "Xét nghiệm máu",
+                        "sampleDate", "2026-12-14",
+                        "facilityName", "MedLab",
+                        "testName", "Glucose",
+                        "value", 11.2,
+                        "unit", "mmol/L",
+                        "referenceLow", 4.0,
+                        "referenceHigh", 10.0))))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode lab = json.readTree(labResponse.getResponse().getContentAsByteArray());
+        assertEquals("HIGH", lab.path("labResult").path("flag").asText());
+    }
+
+    @Test
+    void medicationScheduleCreatesDoseLogsAndAppointmentsCanBeManaged() throws Exception {
+        String email = "schedule-health-" + UUID.randomUUID() + "@example.test";
+        Account patient = createAccount(email, AccountRole.PATIENT);
+        patient.consentGivenAt = Instant.now();
+        accounts.save(patient);
+        Csrf csrf = csrf();
+        MockHttpSession session = login(email, csrf);
+        java.time.LocalDate start = java.time.LocalDate.now().plusDays(1);
+        java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+        Instant firstDose = start.atTime(8, 0).atZone(zone).toInstant();
+
+        mvc.perform(post("/api/reminders")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                        "type", "MEDICATION",
+                        "title", "Private medicine",
+                        "details", "One tablet",
+                        "dueAt", firstDose.toString(),
+                        "repeatDaily", true,
+                        "times", List.of("08:00", "20:00"),
+                        "daysOfWeek", List.of(start.getDayOfWeek().getValue()),
+                        "startDate", start.toString(),
+                        "endDate", start.toString(),
+                        "timeZone", zone.getId()))))
+                .andExpect(status().isOk());
+
+        MvcResult logsResponse = mvc.perform(get("/api/dose-logs")
+                .param("date", start.toString())
+                .session(session))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode doseLogs = json.readTree(logsResponse.getResponse().getContentAsByteArray());
+        assertEquals(2, doseLogs.size());
+        String doseLogId = doseLogs.get(0).path("id").asText();
+        assertEquals("PENDING", doseLogs.get(0).path("status").asText());
+        MvcResult takenResponse = mvc.perform(post("/api/dose-logs/{id}/taken", doseLogId)
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token()))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertEquals("TAKEN", json.readTree(takenResponse.getResponse().getContentAsByteArray())
+                .path("status").asText());
+
+        Instant appointmentAt = Instant.now().plusSeconds(3 * 24 * 3600L);
+        MvcResult appointmentResponse = mvc.perform(post("/api/appointments")
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of(
+                        "title", "Tái khám",
+                        "startsAt", appointmentAt.toString(),
+                        "facilityName", "MedLab",
+                        "doctorName", "Bác sĩ B",
+                        "department", "Nội khoa",
+                        "purpose", "Theo dõi",
+                        "preparation", "Nhịn ăn 8 giờ"))))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode appointment = json.readTree(appointmentResponse.getResponse().getContentAsByteArray());
+        String appointmentId = appointment.path("id").asText();
+        HealthAppointment storedAppointment = appointments.findById(appointmentId).orElseThrow();
+        assertFalse(storedAppointment.encryptedPayload.contains("MedLab"));
+        mvc.perform(put("/api/appointments/{id}/status", appointmentId)
+                .session(session)
+                .cookie(csrf.cookie())
+                .header("X-XSRF-TOKEN", csrf.token())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("status", "ATTENDED"))))
+                .andExpect(status().isOk());
+        assertEquals("ATTENDED", appointments.findById(appointmentId).orElseThrow().status);
     }
 
     @Test

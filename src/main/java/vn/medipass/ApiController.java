@@ -5,6 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.Digits;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -17,7 +22,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 import java.security.SecureRandom;
+import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.*;
 import java.io.ByteArrayOutputStream;
 import java.awt.image.BufferedImage;
@@ -118,15 +125,112 @@ public class ApiController {
     public Map<String, Object> addRecord(Authentication a, @Valid @RequestBody RecordInput input) {
         String id = UUID.randomUUID().toString();
         Instant now = Instant.now();
-        HealthRecord r = new HealthRecord(id, a.getName(),
-                encrypt(Map.of("title", input.title(), "type", input.type(), "date",
-                        Objects.toString(input.date(), now.toString()), "place",
-                        Objects.toString(input.place(), "Hồ sơ cá nhân"), "diagnosis",
-                        Objects.toString(input.diagnosis(), ""))),
-                now);
+        HealthRecord r = new HealthRecord(id, a.getName(), encrypt(recordPayload(
+                input.title(), input.type(), Objects.toString(input.date(), now.toString()),
+                Objects.toString(input.place(), "Hồ sơ cá nhân"), Objects.toString(input.diagnosis(), ""))), now);
         records.save(r);
         audit.append(a.getName(), "RECORD_CREATE", id);
         return recordView(r);
+    }
+
+    @PutMapping("/records/{id}")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    public Map<String, Object> updateRecord(Authentication a, @PathVariable String id,
+            @Valid @RequestBody RecordUpdateInput input) {
+        HealthRecord record = records.findById(id)
+                .filter(row -> row.owner.equals(a.getName()))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        if (record.version != input.version()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Hồ sơ đã được cập nhật ở nơi khác. Hãy tải lại.");
+        }
+        validateIsoDate(input.date(), "Ngày khám");
+        Map<String, Object> payload = recordPayload(
+                input.title(), input.type(), input.date(), input.place(), input.diagnosis());
+        payload.putAll(readRecordPayload(record));
+        payload.put("title", input.title().trim());
+        payload.put("type", input.type());
+        payload.put("date", input.date());
+        payload.put("place", input.place());
+        payload.put("diagnosis", Objects.toString(input.diagnosis(), ""));
+        record.encryptedPayload = encrypt(payload);
+        records.saveAndFlush(record);
+        audit.append(a.getName(), "RECORD_UPDATE", id);
+        return recordView(record);
+    }
+
+    @PostMapping("/prescriptions")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    public Map<String, Object> addPrescription(Authentication a, @Valid @RequestBody PrescriptionInput input) {
+        validateIsoDate(input.date(), "Ngày kê đơn");
+        Map<String, Object> payload = recordPayload(
+                input.title(), "Đơn thuốc", input.date(), input.place(), input.diagnosis());
+        payload.put("prescriber", input.prescriber().trim());
+        payload.put("medications", input.medications());
+        return saveStructuredRecord(a, payload, "PRESCRIPTION_CREATE");
+    }
+
+    @PostMapping("/lab-results")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    public Map<String, Object> addLabResult(Authentication a, @Valid @RequestBody LabResultInput input) {
+        validateIsoDate(input.sampleDate(), "Ngày lấy mẫu");
+        if (input.referenceLow() != null && input.referenceHigh() != null
+                && input.referenceLow().compareTo(input.referenceHigh()) > 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ngưỡng thấp không được lớn hơn ngưỡng cao.");
+        }
+        String flag = input.referenceLow() != null && input.value().compareTo(input.referenceLow()) < 0 ? "LOW"
+                : input.referenceHigh() != null && input.value().compareTo(input.referenceHigh()) > 0 ? "HIGH"
+                        : input.referenceLow() == null && input.referenceHigh() == null ? "UNKNOWN" : "NORMAL";
+        Map<String, Object> lab = new LinkedHashMap<>();
+        lab.put("testName", input.testName().trim());
+        lab.put("value", input.value());
+        lab.put("unit", input.unit().trim());
+        lab.put("referenceLow", input.referenceLow());
+        lab.put("referenceHigh", input.referenceHigh());
+        lab.put("flag", flag);
+        Map<String, Object> payload = recordPayload(
+                input.title(), "Xét nghiệm", input.sampleDate(), input.facilityName(), "");
+        payload.put("labResult", lab);
+        return saveStructuredRecord(a, payload, "LAB_RESULT_CREATE");
+    }
+
+    private Map<String, Object> saveStructuredRecord(Authentication authentication,
+            Map<String, Object> payload, String auditAction) {
+        String id = UUID.randomUUID().toString();
+        HealthRecord record = new HealthRecord(id, authentication.getName(), encrypt(payload), Instant.now());
+        records.save(record);
+        audit.append(authentication.getName(), auditAction, id);
+        return recordView(record);
+    }
+
+    private static Map<String, Object> recordPayload(String title, String type, String date,
+            String place, String diagnosis) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("title", title.trim());
+        payload.put("type", type);
+        payload.put("date", date);
+        payload.put("place", place);
+        payload.put("diagnosis", diagnosis);
+        return payload;
+    }
+
+    private static void validateIsoDate(String value, String label) {
+        try {
+            LocalDate.parse(value);
+        } catch (java.time.DateTimeException error) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, label + " cần đúng định dạng YYYY-MM-DD.");
+        }
+    }
+
+    private Map<String, Object> readRecordPayload(HealthRecord record) {
+        try {
+            return json.readValue(crypto.decrypt(record.encryptedPayload), new TypeReference<>() {
+            });
+        } catch (Exception error) {
+            throw new IllegalStateException("Could not read the encrypted health record.", error);
+        }
     }
 
     @DeleteMapping("/records/{id}")
@@ -612,6 +716,8 @@ public class ApiController {
             });
             m.put("id", r.id);
             m.put("createdAt", r.createdAt);
+            m.put("version", r.version);
+            m.put("editable", true);
             return m;
         } catch (Exception e) {
             throw new IllegalStateException(e);
@@ -636,6 +742,7 @@ public class ApiController {
             result.put("place", "Bác sĩ " + docLabel);
             result.put("content", payload.get("content"));
             result.put("createdAt", contribution.createdAt);
+            result.put("editable", false);
             return result;
         } catch (Exception e) {
             throw new IllegalStateException(e);
@@ -677,6 +784,46 @@ public class ApiController {
             @jakarta.validation.constraints.Size(max = 40) String date,
             @jakarta.validation.constraints.Size(max = 160) String place,
             @jakarta.validation.constraints.Size(max = 2000) String diagnosis) {
+    }
+
+    public record RecordUpdateInput(@NotBlank @jakarta.validation.constraints.Size(max = 160) String title,
+            @NotBlank @jakarta.validation.constraints.Size(max = 40) String type,
+            @NotBlank @jakarta.validation.constraints.Size(max = 40) String date,
+            @NotBlank @jakarta.validation.constraints.Size(max = 160) String place,
+            @jakarta.validation.constraints.Size(max = 2000) String diagnosis,
+            @NotNull Long version) {
+    }
+
+    public record MedicationItemInput(
+            @NotBlank @jakarta.validation.constraints.Size(max = 120) String name,
+            @jakarta.validation.constraints.Size(max = 120) String activeIngredient,
+            @NotBlank @jakarta.validation.constraints.Size(max = 80) String strength,
+            @NotBlank @jakarta.validation.constraints.Size(max = 40) String form,
+            @NotNull @Positive @Digits(integer = 6, fraction = 3) BigDecimal doseAmount,
+            @NotBlank @jakarta.validation.constraints.Size(max = 40) String doseUnit,
+            @Min(1) @Max(6) int timesPerDay,
+            @Min(1) @Max(365) int durationDays,
+            @jakarta.validation.constraints.Size(max = 500) String instructions) {
+    }
+
+    public record PrescriptionInput(
+            @NotBlank @jakarta.validation.constraints.Size(max = 160) String title,
+            @NotBlank String date,
+            @NotBlank @jakarta.validation.constraints.Size(max = 160) String place,
+            @jakarta.validation.constraints.Size(max = 2000) String diagnosis,
+            @NotBlank @jakarta.validation.constraints.Size(max = 120) String prescriber,
+            @NotEmpty List<@Valid MedicationItemInput> medications) {
+    }
+
+    public record LabResultInput(
+            @NotBlank @jakarta.validation.constraints.Size(max = 160) String title,
+            @NotBlank String sampleDate,
+            @NotBlank @jakarta.validation.constraints.Size(max = 160) String facilityName,
+            @NotBlank @jakarta.validation.constraints.Size(max = 120) String testName,
+            @NotNull @Digits(integer = 10, fraction = 4) BigDecimal value,
+            @NotBlank @jakarta.validation.constraints.Size(max = 40) String unit,
+            @Digits(integer = 10, fraction = 4) BigDecimal referenceLow,
+            @Digits(integer = 10, fraction = 4) BigDecimal referenceHigh) {
     }
 
     public record ShareInput(@NotEmpty List<@NotBlank String> scopes, int durationMinutes, Boolean allowDoctorNotes,

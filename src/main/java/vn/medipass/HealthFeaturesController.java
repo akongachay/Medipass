@@ -11,6 +11,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.transaction.annotation.Transactional;
@@ -22,6 +23,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 
 @RestController
@@ -33,6 +37,8 @@ class HealthFeaturesController {
     private final PatientProfileRepository profiles;
     private final HealthDocumentRepository documents;
     private final HealthReminderRepository reminders;
+    private final DoseLogRepository doseLogs;
+    private final HealthAppointmentRepository appointments;
     private final DoctorContributionRepository contributions;
     private final ShareSessionRepository shares;
     private final CryptoService crypto;
@@ -40,10 +46,12 @@ class HealthFeaturesController {
     private final DeviceIdentityService deviceIdentity;
     private final ObjectMapper json;
 
+    @Autowired
     HealthFeaturesController(PatientProfileRepository profiles, HealthDocumentRepository documents,
             HealthReminderRepository reminders, DoctorContributionRepository contributions,
             ShareSessionRepository shares, CryptoService crypto, AuditService audit,
-            ObjectMapper json, DeviceIdentityService deviceIdentity) {
+            ObjectMapper json, DeviceIdentityService deviceIdentity, DoseLogRepository doseLogs,
+            HealthAppointmentRepository appointments) {
         this.profiles = profiles;
         this.documents = documents;
         this.reminders = reminders;
@@ -53,6 +61,15 @@ class HealthFeaturesController {
         this.audit = audit;
         this.json = json;
         this.deviceIdentity = deviceIdentity;
+        this.doseLogs = doseLogs;
+        this.appointments = appointments;
+    }
+
+    HealthFeaturesController(PatientProfileRepository profiles, HealthDocumentRepository documents,
+            HealthReminderRepository reminders, DoctorContributionRepository contributions,
+            ShareSessionRepository shares, CryptoService crypto, AuditService audit,
+            ObjectMapper json, DeviceIdentityService deviceIdentity) {
+        this(profiles, documents, reminders, contributions, shares, crypto, audit, json, deviceIdentity, null, null);
     }
 
     @GetMapping("/profile")
@@ -84,6 +101,21 @@ class HealthFeaturesController {
     List<Map<String, Object>> patientDocuments(Authentication authentication) {
         return documents.findByOwnerOrderByCreatedAtDesc(authentication.getName()).stream()
                 .map(this::documentView).toList();
+    }
+
+    @GetMapping("/documents/{id}/content")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    ResponseEntity<byte[]> patientDocumentContent(Authentication authentication, @PathVariable String id) {
+        HealthDocument document = documents.findByIdAndOwner(id, authentication.getName())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        byte[] content = Base64.getDecoder().decode(crypto.decrypt(document.encryptedContent));
+        audit.append(authentication.getName(), "DOCUMENT_READ", id);
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + document.fileName + "\"")
+                .contentType(MediaType.parseMediaType(document.contentType))
+                .body(content);
     }
 
     @PostMapping(path = "/documents", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -238,8 +270,25 @@ class HealthFeaturesController {
         if (!Set.of("MEDICATION", "FOLLOW_UP").contains(input.type())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Loại nhắc không hợp lệ.");
         }
-        Map<String, Object> payload = Map.of("type", input.type(), "title", input.title().trim(),
-                "details", input.details() == null ? "" : input.details().trim());
+        ZoneId zone = parseZone(input.timeZone());
+        List<String> times = normalizeTimes(input.times(), input.dueAt(), zone);
+        List<Integer> days = normalizeDays(input.daysOfWeek(), input.repeatDaily());
+        LocalDate startDate = parseScheduleDate(input.startDate(), input.dueAt().atZone(zone).toLocalDate());
+        LocalDate endDate = input.endDate() == null || input.endDate().isBlank()
+                ? null
+                : parseScheduleDate(input.endDate(), null);
+        if (endDate != null && endDate.isBefore(startDate)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ngày kết thúc phải sau ngày bắt đầu.");
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("type", input.type());
+        payload.put("title", input.title().trim());
+        payload.put("details", input.details() == null ? "" : input.details().trim());
+        payload.put("times", times);
+        payload.put("daysOfWeek", days);
+        payload.put("startDate", startDate.toString());
+        payload.put("endDate", endDate == null ? "" : endDate.toString());
+        payload.put("timeZone", zone.getId());
         HealthReminder reminder = new HealthReminder(UUID.randomUUID().toString(), authentication.getName(),
                 encrypt(payload), input.dueAt(), input.repeatDaily(), Instant.now());
         reminders.save(reminder);
@@ -255,6 +304,150 @@ class HealthFeaturesController {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
         reminders.delete(reminder);
         audit.append(authentication.getName(), "REMINDER_DELETED", id);
+        return Map.of("status", "deleted");
+    }
+
+    @GetMapping("/dose-logs")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    List<Map<String, Object>> listDoseLogs(Authentication authentication,
+            @RequestParam(required = false) LocalDate date) {
+        LocalDate requestedDate = date == null ? LocalDate.now() : date;
+        Instant now = Instant.now();
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (HealthReminder reminder : reminders.findByOwnerOrderByDueAtAsc(authentication.getName())) {
+            Map<String, Object> payload = readReminderPayload(reminder);
+            if (!"MEDICATION".equals(payload.get("type"))) {
+                continue;
+            }
+            ReminderSchedule schedule = reminderSchedule(reminder, payload);
+            if (requestedDate.isBefore(schedule.startDate())
+                    || (schedule.endDate() != null && requestedDate.isAfter(schedule.endDate()))
+                    || (!reminder.repeatDaily && !requestedDate.equals(schedule.startDate()))
+                    || (!schedule.daysOfWeek().isEmpty()
+                            && !schedule.daysOfWeek().contains(requestedDate.getDayOfWeek().getValue()))) {
+                continue;
+            }
+            for (LocalTime time : schedule.times()) {
+                Instant scheduledAt = requestedDate.atTime(time).atZone(schedule.zone())
+                        .toInstant().truncatedTo(ChronoUnit.SECONDS);
+                DoseLog log = doseLogs.findByOwnerAndReminderIdAndScheduledAt(
+                        authentication.getName(), reminder.id, scheduledAt)
+                        .orElseGet(() -> doseLogs.save(new DoseLog(
+                                UUID.randomUUID().toString(), authentication.getName(), reminder.id, scheduledAt, now)));
+                if (log.status == DoseLogStatus.PENDING && !now.isBefore(scheduledAt.plusSeconds(3600))
+                        || log.status == DoseLogStatus.SNOOZED && log.snoozedUntil != null
+                                && !now.isBefore(log.snoozedUntil.plusSeconds(3600))) {
+                    log.status = DoseLogStatus.MISSED;
+                    log.updatedAt = now;
+                }
+                result.add(doseLogView(log, payload));
+            }
+        }
+        result.sort(Comparator.comparing(row -> (Instant) row.get("scheduledAt")));
+        return result;
+    }
+
+    @PostMapping("/dose-logs/{id}/taken")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    Map<String, Object> markDoseTaken(Authentication authentication, @PathVariable String id) {
+        DoseLog log = ownedDoseLog(authentication.getName(), id);
+        if (log.status == DoseLogStatus.SKIPPED || log.status == DoseLogStatus.TAKEN) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Liều này đã được ghi nhận.");
+        }
+        log.status = DoseLogStatus.TAKEN;
+        log.snoozedUntil = null;
+        log.updatedAt = Instant.now();
+        audit.append(authentication.getName(), "DOSE_LOG_TAKEN", log.id);
+        return doseLogView(log, reminderPayloadFor(authentication.getName(), log.reminderId));
+    }
+
+    @PostMapping("/dose-logs/{id}/skip")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    Map<String, Object> skipDose(Authentication authentication, @PathVariable String id) {
+        DoseLog log = ownedDoseLog(authentication.getName(), id);
+        if (log.status == DoseLogStatus.SKIPPED || log.status == DoseLogStatus.TAKEN) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Liều này đã được ghi nhận.");
+        }
+        log.status = DoseLogStatus.SKIPPED;
+        log.snoozedUntil = null;
+        log.updatedAt = Instant.now();
+        audit.append(authentication.getName(), "DOSE_LOG_SKIPPED", log.id);
+        return doseLogView(log, reminderPayloadFor(authentication.getName(), log.reminderId));
+    }
+
+    @PostMapping("/dose-logs/{id}/snooze")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    Map<String, Object> snoozeDose(Authentication authentication, @PathVariable String id,
+            @Valid @RequestBody SnoozeInput input) {
+        DoseLog log = ownedDoseLog(authentication.getName(), id);
+        if (log.status != DoseLogStatus.PENDING && log.status != DoseLogStatus.SNOOZED) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Chỉ có thể hoãn liều đang chờ.");
+        }
+        if (!Set.of(5, 10, 15, 30).contains(input.minutes()) || log.snoozeCount >= 3) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Chỉ được hoãn 5/10/15/30 phút, tối đa 3 lần.");
+        }
+        log.status = DoseLogStatus.SNOOZED;
+        log.snoozeCount++;
+        log.snoozedUntil = Instant.now().plusSeconds(input.minutes() * 60L);
+        log.updatedAt = Instant.now();
+        audit.append(authentication.getName(), "DOSE_LOG_SNOOZED", log.id + " +" + input.minutes() + "m");
+        return doseLogView(log, reminderPayloadFor(authentication.getName(), log.reminderId));
+    }
+
+    @GetMapping("/appointments")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional(readOnly = true)
+    List<Map<String, Object>> listAppointments(Authentication authentication) {
+        return appointments.findByOwnerOrderByStartsAtAsc(authentication.getName()).stream()
+                .map(this::appointmentView).toList();
+    }
+
+    @PostMapping("/appointments")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    Map<String, Object> createAppointment(Authentication authentication, @Valid @RequestBody AppointmentInput input) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("title", input.title().trim());
+        payload.put("facilityName", input.facilityName().trim());
+        payload.put("doctorName", input.doctorName() == null ? "" : input.doctorName().trim());
+        payload.put("department", input.department() == null ? "" : input.department().trim());
+        payload.put("purpose", input.purpose() == null ? "" : input.purpose().trim());
+        payload.put("preparation", input.preparation() == null ? "" : input.preparation().trim());
+        Instant now = Instant.now();
+        HealthAppointment appointment = new HealthAppointment(
+                UUID.randomUUID().toString(), authentication.getName(), encrypt(payload), input.startsAt(), now);
+        appointments.save(appointment);
+        audit.append(authentication.getName(), "APPOINTMENT_CREATED", appointment.id);
+        return appointmentView(appointment);
+    }
+
+    @PutMapping("/appointments/{id}/status")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    Map<String, Object> updateAppointmentStatus(Authentication authentication, @PathVariable String id,
+            @Valid @RequestBody AppointmentStatusInput input) {
+        HealthAppointment appointment = appointments.findByIdAndOwner(id, authentication.getName())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        if (!Set.of("BOOKED", "ATTENDED", "CANCELLED").contains(input.status())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Trạng thái lịch hẹn không hợp lệ.");
+        }
+        appointment.status = input.status();
+        audit.append(authentication.getName(), "APPOINTMENT_STATUS_UPDATED", id + ":" + input.status());
+        return appointmentView(appointment);
+    }
+
+    @DeleteMapping("/appointments/{id}")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional
+    Map<String, String> deleteAppointment(Authentication authentication, @PathVariable String id) {
+        HealthAppointment appointment = appointments.findByIdAndOwner(id, authentication.getName())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        appointments.delete(appointment);
+        audit.append(authentication.getName(), "APPOINTMENT_DELETED", id);
         return Map.of("status", "deleted");
     }
 
@@ -329,6 +522,136 @@ class HealthFeaturesController {
         }
     }
 
+    private DoseLog ownedDoseLog(String owner, String id) {
+        return doseLogs.findByIdAndOwner(id, owner)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+    }
+
+    private Map<String, Object> reminderPayloadFor(String owner, String reminderId) {
+        return reminders.findByIdAndOwner(reminderId, owner)
+                .map(this::readReminderPayload)
+                .orElseGet(() -> Map.of("title", "Lời nhắc đã xóa"));
+    }
+
+    private Map<String, Object> readReminderPayload(HealthReminder reminder) {
+        try {
+            return json.readValue(crypto.decrypt(reminder.encryptedPayload), new TypeReference<>() {
+            });
+        } catch (Exception error) {
+            throw new IllegalStateException("Could not read the encrypted reminder.", error);
+        }
+    }
+
+    private ReminderSchedule reminderSchedule(HealthReminder reminder, Map<String, Object> payload) {
+        ZoneId zone;
+        try {
+            zone = ZoneId.of(Objects.toString(payload.get("timeZone"), ZoneId.systemDefault().getId()));
+        } catch (java.time.DateTimeException error) {
+            throw new IllegalStateException("The saved reminder time zone is invalid.", error);
+        }
+        List<String> timeValues = json.convertValue(payload.get("times"), new TypeReference<>() {
+        });
+        List<LocalTime> times = timeValues == null || timeValues.isEmpty()
+                ? List.of(reminder.dueAt.atZone(zone).toLocalTime())
+                : timeValues.stream().map(LocalTime::parse).toList();
+        List<Integer> days = json.convertValue(payload.get("daysOfWeek"), new TypeReference<>() {
+        });
+        String rawStart = Objects.toString(payload.get("startDate"), "");
+        LocalDate start = rawStart.isBlank() ? reminder.dueAt.atZone(zone).toLocalDate() : LocalDate.parse(rawStart);
+        String rawEnd = Objects.toString(payload.get("endDate"), "");
+        LocalDate end = rawEnd.isBlank() ? null : LocalDate.parse(rawEnd);
+        return new ReminderSchedule(zone, times, days == null ? List.of() : days, start, end);
+    }
+
+    private static ZoneId parseZone(String value) {
+        try {
+            return value == null || value.isBlank() ? ZoneId.systemDefault() : ZoneId.of(value);
+        } catch (java.time.DateTimeException error) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Múi giờ không hợp lệ.");
+        }
+    }
+
+    private static List<String> normalizeTimes(List<String> supplied, Instant dueAt, ZoneId zone) {
+        if (supplied == null || supplied.isEmpty()) {
+            return List.of(LocalTime.ofInstant(dueAt, zone).truncatedTo(ChronoUnit.MINUTES).toString());
+        }
+        if (supplied.size() > 6) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Chỉ hỗ trợ tối đa 6 giờ uống thuốc mỗi ngày.");
+        }
+        List<String> normalized = new ArrayList<>();
+        for (String value : supplied) {
+            try {
+                if (value == null || value.isBlank()) {
+                    throw new java.time.DateTimeException("Missing time");
+                }
+                String time = LocalTime.parse(value).truncatedTo(ChronoUnit.MINUTES).toString();
+                if (normalized.contains(time)) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Không được lặp giờ uống thuốc.");
+                }
+                normalized.add(time);
+            } catch (java.time.DateTimeException error) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Giờ uống thuốc cần theo định dạng HH:mm.");
+            }
+        }
+        return normalized;
+    }
+
+    private static List<Integer> normalizeDays(List<Integer> supplied, boolean repeatDaily) {
+        if (supplied == null || supplied.isEmpty()) {
+            return List.of();
+        }
+        if (!repeatDaily || supplied.size() > 7 || supplied.stream().anyMatch(day -> day == null || day < 1 || day > 7)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ngày lặp cần từ thứ Hai đến Chủ nhật.");
+        }
+        return supplied.stream().distinct().sorted().toList();
+    }
+
+    private static LocalDate parseScheduleDate(String value, LocalDate fallback) {
+        if (value == null || value.isBlank()) {
+            if (fallback == null) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ngày bắt đầu không hợp lệ.");
+            }
+            return fallback;
+        }
+        try {
+            return LocalDate.parse(value);
+        } catch (java.time.DateTimeException error) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ngày cần theo định dạng YYYY-MM-DD.");
+        }
+    }
+
+    private Map<String, Object> doseLogView(DoseLog log, Map<String, Object> reminderPayload) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("id", log.id);
+        result.put("reminderId", log.reminderId);
+        result.put("title", Objects.toString(reminderPayload.get("title"), "Lời nhắc đã xóa"));
+        result.put("scheduledAt", log.scheduledAt);
+        result.put("status", log.status.name());
+        result.put("snoozeCount", log.snoozeCount);
+        result.put("snoozedUntil", log.snoozedUntil);
+        result.put("updatedAt", log.updatedAt);
+        return result;
+    }
+
+    private Map<String, Object> appointmentView(HealthAppointment appointment) {
+        try {
+            Map<String, Object> result = new LinkedHashMap<>(json.readValue(
+                    crypto.decrypt(appointment.encryptedPayload), new TypeReference<>() {
+                    }));
+            result.put("id", appointment.id);
+            result.put("startsAt", appointment.startsAt);
+            result.put("status", appointment.status);
+            result.put("createdAt", appointment.createdAt);
+            return result;
+        } catch (Exception error) {
+            throw new IllegalStateException("Could not read the encrypted appointment.", error);
+        }
+    }
+
+    private record ReminderSchedule(ZoneId zone, List<LocalTime> times, List<Integer> daysOfWeek,
+            LocalDate startDate, LocalDate endDate) {
+    }
+
     private List<String> scopes(ShareSession share) {
         return ShareSessionSupport.readScopes(share, crypto, json);
     }
@@ -372,17 +695,11 @@ class HealthFeaturesController {
     }
 
     private Map<String, Object> reminderView(HealthReminder reminder) {
-        try {
-            Map<String, Object> result = new LinkedHashMap<>(json.readValue(
-                    crypto.decrypt(reminder.encryptedPayload), new TypeReference<>() {
-                    }));
-            result.put("id", reminder.id);
-            result.put("dueAt", reminder.dueAt);
-            result.put("repeatDaily", reminder.repeatDaily);
-            return result;
-        } catch (Exception error) {
-            throw new IllegalStateException("Could not read the encrypted reminder.", error);
-        }
+        Map<String, Object> result = new LinkedHashMap<>(readReminderPayload(reminder));
+        result.put("id", reminder.id);
+        result.put("dueAt", reminder.dueAt);
+        result.put("repeatDaily", reminder.repeatDaily);
+        return result;
     }
 
     private Map<String, Object> contributionView(DoctorContribution contribution) {
@@ -437,7 +754,23 @@ class HealthFeaturesController {
     }
 
     record ReminderInput(@NotBlank @Size(max = 20) String type, @NotBlank @Size(max = 160) String title,
-            @Size(max = 1000) String details, @NotNull Instant dueAt, boolean repeatDaily) {
+            @Size(max = 1000) String details, @NotNull Instant dueAt, boolean repeatDaily,
+            List<String> times, List<Integer> daysOfWeek, String startDate, String endDate, String timeZone) {
+        ReminderInput(String type, String title, String details, Instant dueAt, boolean repeatDaily) {
+            this(type, title, details, dueAt, repeatDaily, null, null, null, null, null);
+        }
+    }
+
+    record SnoozeInput(int minutes) {
+    }
+
+    record AppointmentInput(@NotBlank @Size(max = 160) String title, @NotNull Instant startsAt,
+            @NotBlank @Size(max = 160) String facilityName, @Size(max = 120) String doctorName,
+            @Size(max = 120) String department, @Size(max = 1000) String purpose,
+            @Size(max = 1000) String preparation) {
+    }
+
+    record AppointmentStatusInput(@NotBlank @Size(max = 16) String status) {
     }
 
     record ContributionInput(@NotBlank @Size(max = 20) String type, @NotBlank @Size(max = 160) String title,

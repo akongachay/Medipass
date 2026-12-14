@@ -18,7 +18,7 @@ class HealthRecord {
     String id;
     @Column(nullable = false)
     String owner;
-    @Column(nullable = false)
+    @Column(nullable = false, length = 16384)
     String encryptedPayload;
     @Column(nullable = false)
     Instant createdAt;
@@ -314,6 +314,94 @@ interface HealthReminderRepository extends JpaRepository<HealthReminder, String>
     List<HealthReminder> findByOwnerOrderByDueAtAsc(String owner);
 
     Optional<HealthReminder> findByIdAndOwner(String id, String owner);
+}
+
+enum DoseLogStatus {
+    PENDING,
+    TAKEN,
+    SNOOZED,
+    SKIPPED,
+    MISSED
+}
+
+@Entity
+@Table(name = "dose_logs", uniqueConstraints = @UniqueConstraint(
+        name = "uq_dose_log_occurrence",
+        columnNames = { "owner", "reminder_id", "scheduled_at" }))
+class DoseLog {
+    @Id
+    String id;
+    @Column(nullable = false)
+    String owner;
+    @Column(name = "reminder_id", nullable = false)
+    String reminderId;
+    @Column(name = "scheduled_at", nullable = false)
+    Instant scheduledAt;
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 16)
+    DoseLogStatus status;
+    @Column(nullable = false)
+    int snoozeCount;
+    Instant snoozedUntil;
+    @Column(nullable = false)
+    Instant updatedAt;
+
+    protected DoseLog() {
+    }
+
+    DoseLog(String id, String owner, String reminderId, Instant scheduledAt, Instant updatedAt) {
+        this.id = id;
+        this.owner = owner;
+        this.reminderId = reminderId;
+        this.scheduledAt = scheduledAt;
+        this.status = DoseLogStatus.PENDING;
+        this.updatedAt = updatedAt;
+    }
+}
+
+interface DoseLogRepository extends JpaRepository<DoseLog, String> {
+    Optional<DoseLog> findByOwnerAndReminderIdAndScheduledAt(String owner, String reminderId, Instant scheduledAt);
+
+    Optional<DoseLog> findByIdAndOwner(String id, String owner);
+
+    List<DoseLog> findByOwnerAndScheduledAtBetweenOrderByScheduledAtAsc(
+            String owner, Instant start, Instant end);
+}
+
+@Entity
+@Table(name = "appointments")
+class HealthAppointment {
+    @Id
+    String id;
+    @Column(nullable = false)
+    String owner;
+    @Lob
+    @Column(nullable = false)
+    String encryptedPayload;
+    @Column(nullable = false)
+    Instant startsAt;
+    @Column(nullable = false, length = 16)
+    String status;
+    @Column(nullable = false)
+    Instant createdAt;
+
+    protected HealthAppointment() {
+    }
+
+    HealthAppointment(String id, String owner, String encryptedPayload, Instant startsAt, Instant createdAt) {
+        this.id = id;
+        this.owner = owner;
+        this.encryptedPayload = encryptedPayload;
+        this.startsAt = startsAt;
+        this.status = "BOOKED";
+        this.createdAt = createdAt;
+    }
+}
+
+interface HealthAppointmentRepository extends JpaRepository<HealthAppointment, String> {
+    List<HealthAppointment> findByOwnerOrderByStartsAtAsc(String owner);
+
+    Optional<HealthAppointment> findByIdAndOwner(String id, String owner);
 }
 
 @Entity
