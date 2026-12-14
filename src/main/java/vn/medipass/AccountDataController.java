@@ -35,6 +35,7 @@ class AccountDataController {
     private final PatientProfileRepository profiles;
     private final HealthDocumentRepository documents;
     private final HealthReminderRepository reminders;
+    private final FamilyMemberRepository familyMembers;
     private final ShareSessionRepository shares;
     private final DoctorContributionRepository contributions;
     private final CryptoService crypto;
@@ -47,7 +48,7 @@ class AccountDataController {
 
     AccountDataController(AccountRepository accounts, HealthRecordRepository records,
             PatientProfileRepository profiles, HealthDocumentRepository documents,
-            HealthReminderRepository reminders, ShareSessionRepository shares,
+            HealthReminderRepository reminders, FamilyMemberRepository familyMembers, ShareSessionRepository shares,
             DoctorContributionRepository contributions, CryptoService crypto,
             AuditService audit, SecurityAlertService securityAlerts,
             PrivacyConsentLedger consentLedger, TrustedDeviceRepository trustedDevices,
@@ -58,6 +59,7 @@ class AccountDataController {
         this.profiles = profiles;
         this.documents = documents;
         this.reminders = reminders;
+        this.familyMembers = familyMembers;
         this.shares = shares;
         this.contributions = contributions;
         this.crypto = crypto;
@@ -116,6 +118,8 @@ class AccountDataController {
                         .map(record -> exportRecord(record)).toList());
                 manifest.put("reminders", reminders.findByOwnerOrderByDueAtAsc(account.email).stream()
                         .map(reminder -> exportReminder(reminder)).toList());
+                manifest.put("familyMembers", familyMembers.findByOwnerOrderByCreatedAtAsc(account.email).stream()
+                        .map(member -> decryptJson(member.encryptedPayload)).toList());
                 manifest.put("contributions", contributions.findByOwnerOrderByCreatedAtDesc(account.email).stream()
                         .map(contribution -> exportContribution(contribution)).toList());
                 manifest.put("accessLog", audit.listForOwner(account.email));
@@ -213,6 +217,7 @@ class AccountDataController {
         profiles.deleteById(email);
         documents.deleteAll(documents.findByOwnerOrderByCreatedAtDesc(email));
         reminders.deleteAll(reminders.findByOwnerOrderByDueAtAsc(email));
+        familyMembers.deleteByOwner(email);
         trustedDevices.deleteByOwner(email);
         securityAlerts.anonymizeSource(email);
         accounts.delete(account);

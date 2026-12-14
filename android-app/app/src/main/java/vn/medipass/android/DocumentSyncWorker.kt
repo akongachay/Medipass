@@ -51,10 +51,11 @@ class DocumentSyncWorker(
                 ?: return Result.failure()
             val plaintext = withContext(Dispatchers.IO) { app.vault.decryptDocument(encryptedPath) }
             try {
+                val (contentType, fileName) = documentMedia(plaintext, id)
                 val part = MultipartBody.Part.createFormData(
                     "file",
-                    "$id.jpg",
-                    plaintext.toRequestBody("image/jpeg".toMediaTypeOrNull())
+                    fileName,
+                    plaintext.toRequestBody(contentType.toMediaTypeOrNull())
                 )
                 val response = app.api.uploadDocument(
                     app.api.csrf().token,
@@ -95,6 +96,18 @@ class DocumentSyncWorker(
     companion object {
         private const val TAG = "DocumentSyncWorker"
         private const val KEY_RECORD_ID = "record_id"
+
+        private fun documentMedia(bytes: ByteArray, id: String): Pair<String, String> {
+            if (bytes.size >= 5 && bytes[0] == '%'.code.toByte() && bytes[1] == 'P'.code.toByte() &&
+                bytes[2] == 'D'.code.toByte() && bytes[3] == 'F'.code.toByte() && bytes[4] == '-'.code.toByte()) {
+                return "application/pdf" to "$id.pdf"
+            }
+            if (bytes.size >= 8 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() &&
+                bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte()) {
+                return "image/png" to "$id.png"
+            }
+            return "image/jpeg" to "$id.jpg"
+        }
 
         fun enqueue(context: Context, recordId: String) {
             val request = OneTimeWorkRequestBuilder<DocumentSyncWorker>()

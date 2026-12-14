@@ -157,9 +157,10 @@ class HealthFeaturesController {
         }
         try {
             byte[] content = file.getBytes();
-            String contentType = validImageType(content, file.getContentType());
+            String contentType = validDocumentType(content, file.getContentType());
             if (contentType == null) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Chỉ chấp nhận ảnh JPEG hoặc PNG hợp lệ.");
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                        "Chỉ chấp nhận JPEG, PNG hoặc PDF hợp lệ, tối đa 5 MB.");
             }
             try {
                 HealthDocument document = new HealthDocument(clientId, authentication.getName(), title.trim(), type,
@@ -459,6 +460,84 @@ class HealthFeaturesController {
                 .map(this::contributionView).toList();
     }
 
+    @GetMapping("/contributions/doctor")
+    @PreAuthorize("hasRole('DOCTOR')")
+    @Transactional(readOnly = true)
+    List<Map<String, Object>> doctorContributions(Authentication authentication) {
+        return contributions.findByDoctorOrderByCreatedAtDesc(authentication.getName()).stream()
+                .map(this::contributionView).toList();
+    }
+
+    @GetMapping("/dose-logs/adherence")
+    @PreAuthorize("hasRole('PATIENT')")
+    @Transactional(readOnly = true)
+    Map<String, Object> doseAdherence(Authentication authentication,
+            @RequestParam(defaultValue = "7") int days,
+            @RequestParam(required = false) String zone) {
+        if (doseLogs == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_IMPLEMENTED, "Nhật ký liều chưa sẵn sàng.");
+        }
+        int window = Math.min(Math.max(days, 1), 30);
+        ZoneId zoneId;
+        try {
+            zoneId = zone == null || zone.isBlank() ? ZoneId.systemDefault() : ZoneId.of(zone);
+        } catch (java.time.DateTimeException error) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Múi giờ không hợp lệ.");
+        }
+        LocalDate today = LocalDate.now(zoneId);
+        Instant start = today.minusDays(window - 1L).atStartOfDay(zoneId).toInstant();
+        Instant end = today.plusDays(1).atStartOfDay(zoneId).toInstant().minusMillis(1);
+        Map<LocalDate, Map<DoseLogStatus, Integer>> counts = new LinkedHashMap<>();
+        for (int offset = window - 1; offset >= 0; offset--) {
+            counts.put(today.minusDays(offset), new EnumMap<>(DoseLogStatus.class));
+        }
+        for (DoseLog log : doseLogs.findByOwnerAndScheduledAtBetweenOrderByScheduledAtAsc(
+                authentication.getName(), start, end)) {
+            LocalDate day = log.scheduledAt.atZone(zoneId).toLocalDate();
+            Map<DoseLogStatus, Integer> dayCounts = counts.get(day);
+            if (dayCounts != null) {
+                dayCounts.merge(log.status, 1, Integer::sum);
+            }
+        }
+        int taken = 0;
+        int skipped = 0;
+        int missed = 0;
+        int pending = 0;
+        int snoozed = 0;
+        List<Map<String, Object>> byDay = new ArrayList<>();
+        for (Map.Entry<LocalDate, Map<DoseLogStatus, Integer>> entry : counts.entrySet()) {
+            int dayTaken = entry.getValue().getOrDefault(DoseLogStatus.TAKEN, 0);
+            int daySkipped = entry.getValue().getOrDefault(DoseLogStatus.SKIPPED, 0);
+            int dayMissed = entry.getValue().getOrDefault(DoseLogStatus.MISSED, 0);
+            int dayPending = entry.getValue().getOrDefault(DoseLogStatus.PENDING, 0);
+            int daySnoozed = entry.getValue().getOrDefault(DoseLogStatus.SNOOZED, 0);
+            taken += dayTaken;
+            skipped += daySkipped;
+            missed += dayMissed;
+            pending += dayPending;
+            snoozed += daySnoozed;
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("date", entry.getKey().toString());
+            row.put("taken", dayTaken);
+            row.put("skipped", daySkipped);
+            row.put("missed", dayMissed);
+            row.put("pending", dayPending);
+            row.put("snoozed", daySnoozed);
+            byDay.add(row);
+        }
+        int decided = taken + skipped + missed;
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("days", window);
+        result.put("taken", taken);
+        result.put("skipped", skipped);
+        result.put("missed", missed);
+        result.put("pending", pending);
+        result.put("snoozed", snoozed);
+        result.put("adherencePercent", decided == 0 ? null : (int) Math.round(taken * 100.0 / decided));
+        result.put("byDay", byDay);
+        return result;
+    }
+
     @PostMapping("/shares/{shareId}/contributions")
     @PreAuthorize("hasRole('DOCTOR')")
     @Transactional
@@ -725,6 +804,19 @@ class HealthFeaturesController {
         } catch (Exception error) {
             throw new IllegalArgumentException("Could not encode health data.", error);
         }
+    }
+
+    private static String validDocumentType(byte[] bytes, String contentType) {
+        String image = validImageType(bytes, contentType);
+        if (image != null) {
+            return image;
+        }
+        boolean pdf = bytes.length >= 5 && bytes[0] == '%' && bytes[1] == 'P' && bytes[2] == 'D' && bytes[3] == 'F'
+                && bytes[4] == '-';
+        if (pdf && ("application/pdf".equals(contentType) || "application/octet-stream".equals(contentType))) {
+            return "application/pdf";
+        }
+        return null;
     }
 
     private static String validImageType(byte[] bytes, String contentType) {

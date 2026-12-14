@@ -444,7 +444,41 @@ interface DoctorContributionRepository extends JpaRepository<DoctorContribution,
 
     List<DoctorContribution> findByDoctor(String doctor);
 
+    List<DoctorContribution> findByDoctorOrderByCreatedAtDesc(String doctor);
+
     List<DoctorContribution> findByShareIdAndStatus(String shareId, String status);
+}
+
+@Entity
+@Table(name = "family_members")
+class FamilyMember {
+    @Id
+    String id;
+    @Column(nullable = false)
+    String owner;
+    @Lob
+    @Column(nullable = false)
+    String encryptedPayload;
+    @Column(nullable = false)
+    Instant createdAt;
+
+    protected FamilyMember() {
+    }
+
+    FamilyMember(String id, String owner, String encryptedPayload, Instant createdAt) {
+        this.id = id;
+        this.owner = owner;
+        this.encryptedPayload = encryptedPayload;
+        this.createdAt = createdAt;
+    }
+}
+
+interface FamilyMemberRepository extends JpaRepository<FamilyMember, String> {
+    List<FamilyMember> findByOwnerOrderByCreatedAtAsc(String owner);
+
+    Optional<FamilyMember> findByIdAndOwner(String id, String owner);
+
+    void deleteByOwner(String owner);
 }
 
 @Entity

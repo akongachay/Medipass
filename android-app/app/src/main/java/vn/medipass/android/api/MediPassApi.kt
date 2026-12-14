@@ -233,6 +233,42 @@ data class DoseLog(
     val snoozedUntil: String? = null
 )
 data class SnoozeInput(val minutes: Int)
+data class AdherenceDay(
+    val date: String,
+    val taken: Int = 0,
+    val skipped: Int = 0,
+    val missed: Int = 0,
+    val pending: Int = 0,
+    val snoozed: Int = 0
+)
+data class AdherenceSummary(
+    val days: Int = 7,
+    val taken: Int = 0,
+    val skipped: Int = 0,
+    val missed: Int = 0,
+    val pending: Int = 0,
+    val snoozed: Int = 0,
+    val adherencePercent: Int? = null,
+    val byDay: List<AdherenceDay> = emptyList()
+)
+data class FamilyMember(
+    val id: String,
+    val displayName: String,
+    val relationship: String,
+    val dateOfBirth: String = "",
+    val bloodType: String = "",
+    val allergies: String = "",
+    val notes: String = "",
+    val createdAt: String = ""
+)
+data class FamilyMemberInput(
+    val displayName: String,
+    val relationship: String,
+    val dateOfBirth: String = "",
+    val bloodType: String = "",
+    val allergies: String = "",
+    val notes: String = ""
+)
 data class Appointment(
     val id: String,
     val title: String,
@@ -471,6 +507,12 @@ interface MediPassApi {
     @GET("api/dose-logs")
     suspend fun doseLogs(@retrofit2.http.Query("date") date: String): List<DoseLog>
 
+    @GET("api/dose-logs/adherence")
+    suspend fun doseAdherence(
+        @retrofit2.http.Query("days") days: Int,
+        @retrofit2.http.Query("zone") zone: String
+    ): AdherenceSummary
+
     @POST("api/dose-logs/{id}/taken")
     suspend fun markDoseTaken(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String): DoseLog
 
@@ -505,6 +547,24 @@ interface MediPassApi {
 
     @GET("api/contributions")
     suspend fun contributions(): List<DoctorContribution>
+
+    @GET("api/contributions/doctor")
+    suspend fun doctorContributions(): List<DoctorContribution>
+
+    @GET("api/family")
+    suspend fun familyMembers(): List<FamilyMember>
+
+    @POST("api/family")
+    suspend fun createFamilyMember(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Body member: FamilyMemberInput
+    ): FamilyMember
+
+    @DELETE("api/family/{id}")
+    suspend fun deleteFamilyMember(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String)
+
+    @GET("api/fhir/patient")
+    suspend fun fhirExport(): Response<ResponseBody>
 
     @POST("api/shares/{shareId}/contributions")
     suspend fun createContribution(

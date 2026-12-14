@@ -16,6 +16,7 @@ import androidx.core.view.setPadding
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+import vn.medipass.android.api.AdherenceSummary
 import vn.medipass.android.api.Appointment
 import vn.medipass.android.api.AppointmentInput
 import vn.medipass.android.api.AppointmentStatusInput
@@ -23,6 +24,7 @@ import vn.medipass.android.api.DoseLog
 import vn.medipass.android.api.MediPassApi
 import vn.medipass.android.api.Reminder
 import vn.medipass.android.api.ReminderInput
+import vn.medipass.android.api.ShareSession
 import vn.medipass.android.api.SnoozeInput
 import java.time.Instant
 import java.time.LocalDate
@@ -38,13 +40,14 @@ internal class HealthScheduleUi(
     private val onRefresh: () -> Unit,
     private val showMessage: (String) -> Unit
 ) {
-    fun addReminderDialog() {
+    fun addReminderDialog(prefillTitle: String = "", prefillDetails: String = "") {
         val types = arrayOf("Nhắc uống thuốc", "Nhắc tái khám")
         val type = Spinner(activity).apply {
             adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, types)
+            if (prefillTitle.isNotBlank()) setSelection(0)
         }
-        val title = editText("Tên thuốc hoặc nội dung nhắc")
-        val details = editText("Liều dùng / ghi chú")
+        val title = editText("Tên thuốc hoặc nội dung nhắc", prefillTitle)
+        val details = editText("Liều dùng / ghi chú", prefillDetails)
         val times = editText("Giờ trong ngày, ví dụ 08:00,14:00,20:00", "09:00")
         val repeat = CheckBox(activity).apply { text = "Lặp theo các ngày đã chọn" }
         val selectedDays = BooleanArray(7)
@@ -63,7 +66,7 @@ internal class HealthScheduleUi(
         val startDate = dateField("Ngày bắt đầu", LocalDate.now())
         val endDate = dateField("Ngày kết thúc (không bắt buộc)", null)
         val form = column(type, title, details, times, repeat, daysButton, startDate, endDate)
-        showForm("Tạo lời nhắc", form, "Lưu") {
+        showForm(if (prefillTitle.isBlank()) "Tạo lời nhắc" else "Tạo nhắc từ đơn thuốc", form, "Lưu") {
             val name = title.text.toString().trim()
             val scheduleTimes = times.text.toString().split(',')
                 .map(String::trim)
@@ -176,10 +179,24 @@ internal class HealthScheduleUi(
         }
     }
 
-    fun loadToday(container: LinearLayout) {
+    fun loadToday(
+        container: LinearLayout,
+        pendingShares: List<ShareSession> = emptyList(),
+        pendingCard: (ShareSession) -> View = { View(activity) }
+    ) {
         container.removeAllViews()
         activity.lifecycleScope.launch {
             try {
+                container.addView(label("Yêu cầu đang chờ", 16, true))
+                if (pendingShares.isEmpty()) {
+                    container.addView(label("Không có yêu cầu chia sẻ đang chờ duyệt.", 13))
+                } else {
+                    pendingShares.forEach { container.addView(pendingCard(it)) }
+                }
+                val adherence = runCatching {
+                    api.doseAdherence(7, ZoneId.systemDefault().id)
+                }.getOrNull()
+                container.addView(adherenceCard(adherence))
                 val today = LocalDate.now()
                 val doseLogs = api.doseLogs(today.toString())
                 if (doseLogs.isEmpty()) {
@@ -206,6 +223,52 @@ internal class HealthScheduleUi(
                 container.addView(label("Không tải được lịch hôm nay: ${error.localizedMessage ?: "lỗi API"}", 13))
             }
         }
+    }
+
+    private fun adherenceCard(summary: AdherenceSummary?) = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(12)
+        setBackgroundColor(0xffffffff.toInt())
+        if (summary == null) {
+            addView(label("Chưa tải được thống kê tuân thủ.", 13))
+            return@apply
+        }
+        val percent = summary.adherencePercent
+        addView(label(
+            if (percent == null) "Tuân thủ 7 ngày: chưa có liều đã chốt"
+            else "Tuân thủ 7 ngày: $percent% đã uống (${summary.taken}/${summary.taken + summary.skipped + summary.missed})",
+            14,
+            true
+        ))
+        summary.byDay.forEach { day ->
+            val total = (day.taken + day.skipped + day.missed + day.pending + day.snoozed).coerceAtLeast(1)
+            val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(label(day.date.takeLast(5), 12), LinearLayout.LayoutParams(120, -2))
+            val bar = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(0, 28, 1f)
+            }
+            fun segment(weight: Int, color: Int) {
+                if (weight <= 0) return
+                bar.addView(View(activity).apply {
+                    setBackgroundColor(color)
+                    layoutParams = LinearLayout.LayoutParams(0, -1, weight.toFloat() / total)
+                })
+            }
+            segment(day.taken, 0xff1b7a5a.toInt())
+            segment(day.pending + day.snoozed, 0xfff2c14e.toInt())
+            segment(day.skipped, 0xff8aa0b2.toInt())
+            segment(day.missed, 0xffc45050.toInt())
+            if (bar.childCount == 0) {
+                bar.addView(View(activity).apply {
+                    setBackgroundColor(0xffe6eeea.toInt())
+                    layoutParams = LinearLayout.LayoutParams(-1, -1)
+                })
+            }
+            row.addView(bar)
+            addView(row)
+        }
+        addView(label("Xanh: đã uống · vàng: đang chờ · xám: bỏ qua · đỏ: quên", 12))
     }
 
     private fun doseLogCard(log: DoseLog) = LinearLayout(activity).apply {
