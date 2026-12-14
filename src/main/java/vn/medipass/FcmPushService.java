@@ -36,9 +36,9 @@ class FcmPushService {
     private GoogleCredentials credentials;
 
     FcmPushService(@Value("${medipass.fcm.project-id:}") String projectId,
-                   @Value("${medipass.fcm.service-account:}") String serviceAccountPath,
-                   TrustedDeviceRepository devices, AccountRepository accounts,
-                   CryptoService crypto, ObjectMapper json) {
+            @Value("${medipass.fcm.service-account:}") String serviceAccountPath,
+            TrustedDeviceRepository devices, AccountRepository accounts,
+            CryptoService crypto, ObjectMapper json) {
         this.projectId = projectId;
         this.serviceAccountPath = serviceAccountPath;
         this.devices = devices;
@@ -49,53 +49,69 @@ class FcmPushService {
 
     @Async
     void notifyOwner(String owner, String kind) {
-        sendToDevices(devices.findByOwnerAndActiveTrue(owner), kind);
+        notifyUser(owner, kind, "MediPass", "Có cập nhật mới cần bạn xem trong ứng dụng.", null);
+    }
+
+    @Async
+    void notifyUser(String email, String kind, String title, String body, String shareId) {
+        if (email == null || email.isBlank())
+            return;
+        sendToDevices(devices.findByOwnerAndActiveTrue(email), kind, title, body, shareId);
     }
 
     @Async
     void notifyAdministrators(String kind) {
         accounts.findAll().stream()
-            .filter(account -> account.role == AccountRole.ADMIN && account.canAuthenticate())
-            .forEach(account -> sendToDevices(devices.findByOwnerAndActiveTrue(account.email), kind));
+                .filter(account -> account.role == AccountRole.ADMIN && account.canAuthenticate())
+                .forEach(account -> sendToDevices(
+                        devices.findByOwnerAndActiveTrue(account.email),
+                        kind,
+                        "MediPass",
+                        "Có cập nhật mới cần bạn xem trong ứng dụng.",
+                        null));
     }
 
-    private void sendToDevices(List<TrustedDevice> targets, String kind) {
-        if (targets.isEmpty()) return;
+    private void sendToDevices(List<TrustedDevice> targets, String kind, String title, String body, String shareId) {
+        if (targets.isEmpty())
+            return;
         if (projectId.isBlank() || serviceAccountPath.isBlank()) {
             if (missingConfigReported.compareAndSet(false, true)) {
-                log.warn("FCM is not configured; push delivery is disabled until project ID and service-account path are set.");
+                log.warn(
+                        "FCM is not configured; push delivery is disabled until project ID and service-account path are set.");
             }
             return;
         }
         for (TrustedDevice device : targets) {
-            if (device.encryptedFcmToken == null || device.encryptedFcmToken.isBlank()) continue;
+            if (device.encryptedFcmToken == null || device.encryptedFcmToken.isBlank())
+                continue;
             try {
                 String token = crypto.decrypt(device.encryptedFcmToken);
-                send(token, kind);
+                send(token, kind, title, body, shareId);
             } catch (Exception error) {
                 log.error("FCM delivery failed for registered device {}.", device.id, error);
             }
         }
     }
 
-    private void send(String token, String kind) throws Exception {
-        Map<String, String> data = Map.of(
-            "title", "MediPass",
-            "body", "Có cập nhật mới cần bạn xem trong ứng dụng.",
-            "kind", kind
-        );
+    private void send(String token, String kind, String title, String body, String shareId) throws Exception {
+        Map<String, String> data = new java.util.LinkedHashMap<>();
+        data.put("title", title);
+        data.put("body", body);
+        data.put("kind", kind);
+        if (shareId != null && !shareId.isBlank()) {
+            data.put("shareId", shareId);
+        }
         byte[] payload = json.writeValueAsBytes(Map.of("message", Map.of(
-            "token", token,
-            "data", data,
-            "android", Map.of("priority", "HIGH")
-        )));
+                "token", token,
+                "data", data,
+                "android", Map.of("priority", "HIGH"))));
         HttpRequest request = HttpRequest.newBuilder()
-            .uri(URI.create("https://fcm.googleapis.com/v1/projects/" + projectId + "/messages:send"))
-            .timeout(Duration.ofSeconds(15))
-            .header("Authorization", "Bearer " + accessToken())
-            .header("Content-Type", "application/json; charset=utf-8")
-            .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
-            .build();
+                .uri(URI.create("https://fcm.googleapis.com/v1/projects/" + projectId + "/messages:send"))
+                .timeout(Duration.ofSeconds(15))
+                .header("Authorization", "Bearer " + accessToken())
+                .header("Content-Type", "application/json; charset=utf-8")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
+                .build();
         HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new IllegalStateException("FCM returned HTTP " + response.statusCode() + ".");

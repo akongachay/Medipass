@@ -50,12 +50,27 @@ data class ApiRecord(
     val diagnosis: String? = null,
     val content: String? = null
 )
-data class ShareInput(val scopes: List<String>, val durationMinutes: Int, val allowDoctorNotes: Boolean = false)
+data class ShareInput(
+    val scopes: List<String>,
+    val durationMinutes: Int,
+    val allowDoctorNotes: Boolean = false,
+    val qrTtlMinutes: Int = 5,
+    val maxViews: Int? = null,
+    val lookbackMonths: Int? = null,
+    val selectedRecordIds: List<String>? = null,
+    val selectedDocumentIds: List<String>? = null
+)
 data class ShareResponse(
     val id: String,
     val token: String,
+    val shareUrl: String = "",
     val qrDataUrl: String,
     val expiresAt: String,
+    val qrExpiresAt: String = "",
+    val qrTtlMinutes: Int = 5,
+    val maxViews: Int? = null,
+    val lookbackMonths: Int? = null,
+    val selectedCount: Int = 0,
     val status: String,
     val allowDoctorNotes: Boolean = false
 )
@@ -66,12 +81,32 @@ data class ShareSession(
     val doctorName: String = "",
     val doctorFacility: String = "",
     val scopes: List<String> = emptyList(),
+    val status: String = "",
     val requested: Boolean = false,
     val approved: Boolean = false,
     val allowDoctorNotes: Boolean = false,
     val revoked: Boolean = false,
     val qrExpired: Boolean = false,
-    val expiresAt: String = ""
+    val createdAt: String = "",
+    val qrExpiresAt: String = "",
+    val scannedAt: String? = null,
+    val approvalExpiresAt: String? = null,
+    val approvedAt: String? = null,
+    val deniedAt: String? = null,
+    val revokedAt: String? = null,
+    val expiresAt: String = "",
+    val decisionReason: String? = null,
+    val verificationCode: String? = null,
+    val durationMinutes: Int? = null,
+    val qrTtlMinutes: Int? = null,
+    val maxViews: Int? = null,
+    val viewCount: Int = 0,
+    val accessedItemCount: Int = 0,
+    val lastAccessedAt: String? = null,
+    val lookbackMonths: Int? = null,
+    val selectedCount: Int = 0,
+    val extensionRequestedMinutes: Int? = null,
+    val extensionRequestedAt: String? = null
 )
 data class PatientProfile(
     val bloodType: String = "",
@@ -134,7 +169,18 @@ data class ScanResponse(
     val patient: String,
     val doctorName: String = "",
     val doctorFacility: String = "",
+    val verificationCode: String = "",
+    val approvalExpiresAt: String = "",
     val status: String
+)
+data class ReasonInput(val reason: String? = null)
+data class ExtensionInput(val minutes: Int)
+data class RevokeAllResponse(val status: String = "", val revokedCount: Int = 0)
+data class SharedBundleResponse(
+    val share: ShareSession,
+    val profile: PatientProfile? = null,
+    val records: List<ApiRecord> = emptyList(),
+    val documents: List<HealthDocument> = emptyList()
 )
 data class AuditIntegrity(val valid: Boolean = false, val events: Int = 0)
 data class PushTokenInput(val deviceId: String, val token: String)
@@ -316,6 +362,9 @@ interface MediPassApi {
     @POST("api/shares")
     suspend fun createShare(@Header("X-XSRF-TOKEN") csrf: String, @Body share: ShareInput): ShareResponse
 
+    @POST("api/shares/{id}/regenerate-qr")
+    suspend fun regenerateQr(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String): ShareResponse
+
     @POST("api/shares/scan")
     suspend fun scanShare(@Header("X-XSRF-TOKEN") csrf: String, @Body token: Map<String, String>): ScanResponse
 
@@ -323,19 +372,52 @@ interface MediPassApi {
     suspend fun patientShares(): List<ShareSession>
 
     @GET("api/shares/doctor")
-    suspend fun doctorShares(): List<ShareSession>
+    suspend fun doctorShares(@retrofit2.http.Query("includeHistory") includeHistory: Boolean = false): List<ShareSession>
+
+    @GET("api/shares/{id}/status")
+    suspend fun shareStatus(@Path("id") id: String): ShareSession
 
     @POST("api/shares/{id}/approve")
-    suspend fun approveShare(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String)
+    suspend fun approveShare(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String): ShareSession
 
     @POST("api/shares/{id}/deny")
-    suspend fun denyShare(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String)
+    suspend fun denyShare(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Path("id") id: String,
+        @Body body: ReasonInput = ReasonInput()
+    )
 
     @POST("api/shares/{id}/revoke")
-    suspend fun revokeShare(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String)
+    suspend fun revokeShare(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Path("id") id: String,
+        @Body body: ReasonInput = ReasonInput()
+    )
+
+    @POST("api/shares/revoke-all")
+    suspend fun revokeAllShares(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Body body: ReasonInput = ReasonInput()
+    ): RevokeAllResponse
+
+    @POST("api/shares/{id}/extension-request")
+    suspend fun requestShareExtension(
+        @Header("X-XSRF-TOKEN") csrf: String,
+        @Path("id") id: String,
+        @Body input: ExtensionInput
+    ): ShareSession
+
+    @POST("api/shares/{id}/extension/approve")
+    suspend fun approveShareExtension(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String): ShareSession
+
+    @POST("api/shares/{id}/extension/deny")
+    suspend fun denyShareExtension(@Header("X-XSRF-TOKEN") csrf: String, @Path("id") id: String): ShareSession
 
     @GET("api/shares/{id}/records")
     suspend fun sharedRecords(@Path("id") id: String): List<ApiRecord>
+
+    @GET("api/shares/{id}/bundle")
+    suspend fun sharedBundle(@Path("id") id: String): SharedBundleResponse
 
     @GET("api/admin/audit")
     suspend fun verifyAudit(): AuditIntegrity

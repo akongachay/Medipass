@@ -46,13 +46,13 @@ class AccountDataController {
     private final TransactionTemplate readTransaction;
 
     AccountDataController(AccountRepository accounts, HealthRecordRepository records,
-                          PatientProfileRepository profiles, HealthDocumentRepository documents,
-                          HealthReminderRepository reminders, ShareSessionRepository shares,
-                          DoctorContributionRepository contributions, CryptoService crypto,
-                          AuditService audit, SecurityAlertService securityAlerts,
-                          PrivacyConsentLedger consentLedger, TrustedDeviceRepository trustedDevices,
-                          ObjectMapper json,
-                          PlatformTransactionManager transactionManager) {
+            PatientProfileRepository profiles, HealthDocumentRepository documents,
+            HealthReminderRepository reminders, ShareSessionRepository shares,
+            DoctorContributionRepository contributions, CryptoService crypto,
+            AuditService audit, SecurityAlertService securityAlerts,
+            PrivacyConsentLedger consentLedger, TrustedDeviceRepository trustedDevices,
+            ObjectMapper json,
+            PlatformTransactionManager transactionManager) {
         this.accounts = accounts;
         this.records = records;
         this.profiles = profiles;
@@ -90,74 +90,72 @@ class AccountDataController {
             }
         };
         return ResponseEntity.ok()
-            .cacheControl(CacheControl.noStore())
-            .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"medipass-export.zip\"")
-            .contentType(MediaType.parseMediaType("application/zip"))
-            .body(body);
+                .cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"medipass-export.zip\"")
+                .contentType(MediaType.parseMediaType("application/zip"))
+                .body(body);
     }
 
     private void writeExport(String email, OutputStream output) throws IOException {
         Account account = account(email);
         try (ZipOutputStream zip = new ZipOutputStream(output, StandardCharsets.UTF_8)) {
-                Map<String, Object> manifest = new LinkedHashMap<>();
-                manifest.put("exportedAt", Instant.now());
-                manifest.put("account", Map.of(
+            Map<String, Object> manifest = new LinkedHashMap<>();
+            manifest.put("exportedAt", Instant.now());
+            manifest.put("account", Map.of(
                     "email", account.email,
                     "fullName", account.fullName,
                     "role", account.role.name(),
-                    "facilityName", Objects.toString(account.facilityName, "")
-                ));
-                manifest.put("consentGivenAt", account.consentGivenAt);
-                manifest.put("consentWithdrawnAt", account.consentWithdrawnAt);
-                manifest.put("consentHistory", consentLedger.history(account.email));
-                if (account.role == AccountRole.PATIENT) {
-                    manifest.put("profile", profiles.findById(account.email)
+                    "facilityName", Objects.toString(account.facilityName, "")));
+            manifest.put("consentGivenAt", account.consentGivenAt);
+            manifest.put("consentWithdrawnAt", account.consentWithdrawnAt);
+            manifest.put("consentHistory", consentLedger.history(account.email));
+            if (account.role == AccountRole.PATIENT) {
+                manifest.put("profile", profiles.findById(account.email)
                         .map(profile -> decryptJson(profile.encryptedPayload)).orElse(Map.of()));
-                    manifest.put("records", records.findByOwnerOrderByCreatedAtDesc(account.email).stream()
+                manifest.put("records", records.findByOwnerOrderByCreatedAtDesc(account.email).stream()
                         .map(record -> exportRecord(record)).toList());
-                    manifest.put("reminders", reminders.findByOwnerOrderByDueAtAsc(account.email).stream()
+                manifest.put("reminders", reminders.findByOwnerOrderByDueAtAsc(account.email).stream()
                         .map(reminder -> exportReminder(reminder)).toList());
-                    manifest.put("contributions", contributions.findByOwnerOrderByCreatedAtDesc(account.email).stream()
+                manifest.put("contributions", contributions.findByOwnerOrderByCreatedAtDesc(account.email).stream()
                         .map(contribution -> exportContribution(contribution)).toList());
-                    manifest.put("accessLog", audit.listForOwner(account.email));
-                    List<Map<String, Object>> exportedDocuments = new ArrayList<>();
-                    try (Stream<HealthDocument> ownedDocuments = documents.streamByOwner(account.email)) {
-                        ownedDocuments.forEach(document -> {
-                            String path = "documents/" + document.id + "-" + safeFilename(document.fileName);
-                            byte[] documentBytes = Base64.getDecoder().decode(crypto.decrypt(document.encryptedContent));
-                            try {
-                                put(zip, path, documentBytes);
-                            } catch (IOException error) {
-                                throw new UncheckedIOException(error);
-                            } finally {
-                                Arrays.fill(documentBytes, (byte) 0);
-                            }
-                            Map<String, Object> metadata = new LinkedHashMap<>();
-                            metadata.put("id", document.id);
-                            metadata.put("title", document.title);
-                            metadata.put("type", document.type);
-                            metadata.put("contentType", document.contentType);
-                            metadata.put("fileName", document.fileName);
-                            metadata.put("visitDate", document.visitDate);
-                            metadata.put("facilityName", document.facilityName);
-                            metadata.put("diagnosis", document.diagnosis);
-                            metadata.put("createdAt", document.createdAt);
-                            metadata.put("path", path);
-                            exportedDocuments.add(metadata);
-                        });
-                    }
-                    manifest.put("documents", exportedDocuments);
+                manifest.put("accessLog", audit.listForOwner(account.email));
+                List<Map<String, Object>> exportedDocuments = new ArrayList<>();
+                try (Stream<HealthDocument> ownedDocuments = documents.streamByOwner(account.email)) {
+                    ownedDocuments.forEach(document -> {
+                        String path = "documents/" + document.id + "-" + safeFilename(document.fileName);
+                        byte[] documentBytes = Base64.getDecoder().decode(crypto.decrypt(document.encryptedContent));
+                        try {
+                            put(zip, path, documentBytes);
+                        } catch (IOException error) {
+                            throw new UncheckedIOException(error);
+                        } finally {
+                            Arrays.fill(documentBytes, (byte) 0);
+                        }
+                        Map<String, Object> metadata = new LinkedHashMap<>();
+                        metadata.put("id", document.id);
+                        metadata.put("title", document.title);
+                        metadata.put("type", document.type);
+                        metadata.put("contentType", document.contentType);
+                        metadata.put("fileName", document.fileName);
+                        metadata.put("visitDate", document.visitDate);
+                        metadata.put("facilityName", document.facilityName);
+                        metadata.put("diagnosis", document.diagnosis);
+                        metadata.put("createdAt", document.createdAt);
+                        metadata.put("path", path);
+                        exportedDocuments.add(metadata);
+                    });
                 }
-                if (account.role == AccountRole.DOCTOR && account.encryptedLicenseDocument != null) {
-                    String path = "license/" + safeFilename(Objects.toString(account.licenseDocumentName, "license"));
-                    put(zip, path, Base64.getDecoder().decode(crypto.decrypt(account.encryptedLicenseDocument)));
-                    manifest.put("licenseDocument", Map.of(
+                manifest.put("documents", exportedDocuments);
+            }
+            if (account.role == AccountRole.DOCTOR && account.encryptedLicenseDocument != null) {
+                String path = "license/" + safeFilename(Objects.toString(account.licenseDocumentName, "license"));
+                put(zip, path, Base64.getDecoder().decode(crypto.decrypt(account.encryptedLicenseDocument)));
+                manifest.put("licenseDocument", Map.of(
                         "fileName", Objects.toString(account.licenseDocumentName, "license"),
                         "contentType", Objects.toString(account.licenseDocumentType, "application/octet-stream"),
-                        "path", path
-                    ));
-                }
-                put(zip, "manifest.json", json.writeValueAsBytes(manifest));
+                        "path", path));
+            }
+            put(zip, "manifest.json", json.writeValueAsBytes(manifest));
         }
     }
 
@@ -170,10 +168,14 @@ class AccountDataController {
         if (account.consentGivenAt == null || account.consentWithdrawnAt != null) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "There is no active consent to withdraw.");
         }
-        account.consentWithdrawnAt = Instant.now();
+        Instant now = Instant.now();
+        account.consentWithdrawnAt = now;
         consentLedger.withdraw(account);
-        shares.findByOwner(account.email).forEach(share -> share.revoked = true);
-        shares.findByDoctor(account.email).forEach(share -> share.revoked = true);
+        String reason = "Rút lại đồng ý xử lý dữ liệu";
+        shares.findByOwner(account.email)
+                .forEach(share -> ShareSessionSupport.revokeAndCancelPending(share, contributions, reason, now));
+        shares.findByDoctor(account.email)
+                .forEach(share -> ShareSessionSupport.revokeAndCancelPending(share, contributions, reason, now));
         audit.append(account.email, account.email, "CONSENT_WITHDRAWN", "All active share sessions revoked");
         return Map.of("status", "consent_withdrawn");
     }
@@ -192,7 +194,7 @@ class AccountDataController {
         account.consentScopes = String.join(",", PrivacyConsentPolicy.SCOPES);
         consentLedger.accept(account.email);
         audit.append(account.email, account.email, "PRIVACY_CONSENT_ACCEPTED",
-            account.consentPolicyVersion + "|" + account.consentPolicyHash);
+                account.consentPolicyVersion + "|" + account.consentPolicyHash);
         return Map.of("status", "consent_active");
     }
 
@@ -221,12 +223,13 @@ class AccountDataController {
 
     private Account account(String email) {
         return accounts.findByEmailIgnoreCase(email)
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED));
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED));
     }
 
     private static void requireNonAdmin(Account account) {
         if (account.role == AccountRole.ADMIN) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator accounts cannot use patient data controls.");
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Administrator accounts cannot use patient data controls.");
         }
     }
 
@@ -256,7 +259,8 @@ class AccountDataController {
 
     private Map<String, Object> decryptJson(String encrypted) {
         try {
-            return json.readValue(crypto.decrypt(encrypted), new TypeReference<>() {});
+            return json.readValue(crypto.decrypt(encrypted), new TypeReference<>() {
+            });
         } catch (Exception error) {
             throw new IllegalStateException("Could not decrypt account export data.", error);
         }

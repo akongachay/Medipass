@@ -41,9 +41,9 @@ class HealthFeaturesController {
     private final ObjectMapper json;
 
     HealthFeaturesController(PatientProfileRepository profiles, HealthDocumentRepository documents,
-                             HealthReminderRepository reminders, DoctorContributionRepository contributions,
-                             ShareSessionRepository shares, CryptoService crypto, AuditService audit,
-                             ObjectMapper json, DeviceIdentityService deviceIdentity) {
+            HealthReminderRepository reminders, DoctorContributionRepository contributions,
+            ShareSessionRepository shares, CryptoService crypto, AuditService audit,
+            ObjectMapper json, DeviceIdentityService deviceIdentity) {
         this.profiles = profiles;
         this.documents = documents;
         this.reminders = reminders;
@@ -60,8 +60,8 @@ class HealthFeaturesController {
     @Transactional(readOnly = true)
     Map<String, Object> getProfile(Authentication authentication) {
         return profiles.findById(authentication.getName())
-            .map(profile -> profileView(profile, true))
-            .orElseGet(() -> profileView(null, false));
+                .map(profile -> profileView(profile, true))
+                .orElseGet(() -> profileView(null, false));
     }
 
     @PutMapping("/profile")
@@ -70,7 +70,7 @@ class HealthFeaturesController {
     Map<String, Object> saveProfile(Authentication authentication, @Valid @RequestBody ProfileInput input) {
         Instant now = Instant.now();
         PatientProfile profile = profiles.findById(authentication.getName())
-            .orElseGet(() -> new PatientProfile(authentication.getName(), "{}", now));
+                .orElseGet(() -> new PatientProfile(authentication.getName(), "{}", now));
         profile.encryptedPayload = encrypt(input);
         profile.updatedAt = now;
         profiles.save(profile);
@@ -83,20 +83,20 @@ class HealthFeaturesController {
     @Transactional(readOnly = true)
     List<Map<String, Object>> patientDocuments(Authentication authentication) {
         return documents.findByOwnerOrderByCreatedAtDesc(authentication.getName()).stream()
-            .map(this::documentView).toList();
+                .map(this::documentView).toList();
     }
 
     @PostMapping(path = "/documents", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @PreAuthorize("hasRole('PATIENT')")
     @Transactional
     Map<String, Object> uploadDocument(Authentication authentication,
-                                       @RequestParam("title") @NotBlank @Size(max = 160) String title,
-                                       @RequestParam("type") @NotBlank String type,
-                                       @RequestParam("clientId") @NotBlank String clientId,
-                                       @RequestParam(value = "visitDate", required = false) @Size(max = 40) String visitDate,
-                                       @RequestParam(value = "facilityName", required = false) @Size(max = 160) String facilityName,
-                                       @RequestParam(value = "diagnosis", required = false) @Size(max = 2000) String diagnosis,
-                                       @RequestPart("file") MultipartFile file) {
+            @RequestParam("title") @NotBlank @Size(max = 160) String title,
+            @RequestParam("type") @NotBlank String type,
+            @RequestParam("clientId") @NotBlank String clientId,
+            @RequestParam(value = "visitDate", required = false) @Size(max = 40) String visitDate,
+            @RequestParam(value = "facilityName", required = false) @Size(max = 160) String facilityName,
+            @RequestParam(value = "diagnosis", required = false) @Size(max = 2000) String diagnosis,
+            @RequestPart("file") MultipartFile file) {
         if (!DOCUMENT_TYPES.contains(type)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Loại tài liệu không hợp lệ.");
         }
@@ -131,11 +131,11 @@ class HealthFeaturesController {
             }
             try {
                 HealthDocument document = new HealthDocument(clientId, authentication.getName(), title.trim(), type,
-                    contentType, safeFilename(file.getOriginalFilename()), normalizedVisitDate,
-                    facilityName == null || facilityName.isBlank() ? null : facilityName.trim(),
-                    diagnosis == null || diagnosis.isBlank() ? null : diagnosis.trim(),
-                    crypto.encrypt(Base64.getEncoder().encodeToString(content)),
-                    Instant.now());
+                        contentType, safeFilename(file.getOriginalFilename()), normalizedVisitDate,
+                        facilityName == null || facilityName.isBlank() ? null : facilityName.trim(),
+                        diagnosis == null || diagnosis.isBlank() ? null : diagnosis.trim(),
+                        crypto.encrypt(Base64.getEncoder().encodeToString(content)),
+                        Instant.now());
                 documents.save(document);
                 audit.append(authentication.getName(), "DOCUMENT_UPLOADED", clientId);
                 return documentView(document);
@@ -152,7 +152,7 @@ class HealthFeaturesController {
     @Transactional
     Map<String, String> deleteDocument(Authentication authentication, @PathVariable String id) {
         HealthDocument document = documents.findByIdAndOwner(id, authentication.getName())
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
         documents.delete(document);
         audit.append(authentication.getName(), "DOCUMENT_DELETED", id);
         return Map.of("status", "deleted");
@@ -161,48 +161,66 @@ class HealthFeaturesController {
     @GetMapping("/shares/{shareId}/profile")
     @PreAuthorize("hasRole('DOCTOR')")
     @Transactional
-    Map<String, Object> sharedProfile(Authentication authentication, @PathVariable String shareId, HttpServletRequest request) {
-        ShareSession share = activeDoctorShare(authentication.getName(), shareId);
+    Map<String, Object> sharedProfile(Authentication authentication, @PathVariable String shareId,
+            HttpServletRequest request) {
+        Instant now = Instant.now();
+        ShareSession share = ShareSessionSupport.requireActiveDoctorShare(shares, authentication.getName(), shareId,
+                now);
         if (!scopes(share).contains("Hồ sơ tóm tắt")) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Phiên này không được cấp quyền xem hồ sơ tóm tắt.");
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Phiên này không được cấp quyền xem hồ sơ tóm tắt.");
         }
         PatientProfile profile = profiles.findById(share.owner)
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Bệnh nhân chưa tạo hồ sơ tóm tắt."));
+                .orElseThrow(
+                        () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Bệnh nhân chưa tạo hồ sơ tóm tắt."));
+        ShareSessionSupport.recordAccess(share, 1, now);
         audit.append(authentication.getName(), share.owner, "SHARED_PROFILE_READ", shareId,
-            deviceIdentity.labelForAudit(authentication.getName(), request));
+                deviceIdentity.labelForAudit(authentication.getName(), request));
         return profileView(profile, true);
     }
 
     @GetMapping("/shares/{shareId}/documents")
     @PreAuthorize("hasRole('DOCTOR')")
-    @Transactional(readOnly = true)
-    List<Map<String, Object>> sharedDocuments(Authentication authentication, @PathVariable String shareId) {
-        ShareSession share = activeDoctorShare(authentication.getName(), shareId);
+    @Transactional
+    List<Map<String, Object>> sharedDocuments(Authentication authentication, @PathVariable String shareId,
+            HttpServletRequest request) {
+        Instant now = Instant.now();
+        ShareSession share = ShareSessionSupport.requireActiveDoctorShare(shares, authentication.getName(), shareId,
+                now);
         List<String> scope = scopes(share);
-        return documents.findByOwnerOrderByCreatedAtDesc(share.owner).stream()
-            .filter(document -> documentAllowed(scope, document))
-            .map(this::documentView).toList();
+        ShareSessionSupport.ShareFilter filter = ShareSessionSupport.readFilter(share, crypto, json);
+        List<Map<String, Object>> visible = documents.findByOwnerOrderByCreatedAtDesc(share.owner).stream()
+                .filter(document -> ShareSessionSupport.isDocumentAllowed(scope, filter, document, now))
+                .map(this::documentView).toList();
+        ShareSessionSupport.recordAccess(share, visible.size(), now);
+        audit.append(authentication.getName(), share.owner, "SHARED_DOCUMENTS_LIST", shareId,
+                deviceIdentity.labelForAudit(authentication.getName(), request));
+        return visible;
     }
 
     @GetMapping("/shares/{shareId}/documents/{documentId}/content")
     @PreAuthorize("hasRole('DOCTOR')")
     @Transactional
     ResponseEntity<byte[]> sharedDocumentContent(Authentication authentication, @PathVariable String shareId,
-                                                  @PathVariable String documentId, HttpServletRequest request) {
-        ShareSession share = activeDoctorShare(authentication.getName(), shareId);
+            @PathVariable String documentId, HttpServletRequest request) {
+        Instant now = Instant.now();
+        ShareSession share = ShareSessionSupport.requireActiveDoctorShare(shares, authentication.getName(), shareId,
+                now);
         HealthDocument document = documents.findByIdAndOwner(documentId, share.owner)
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
-        if (!documentAllowed(scopes(share), document)) {
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        if (!ShareSessionSupport.isDocumentAllowed(scopes(share),
+                ShareSessionSupport.readFilter(share, crypto, json), document, now)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Tài liệu không thuộc phạm vi chia sẻ.");
         }
         byte[] content = Base64.getDecoder().decode(crypto.decrypt(document.encryptedContent));
+        ShareSessionSupport.recordAccess(share, 1, now);
         audit.append(authentication.getName(), share.owner, "SHARED_DOCUMENT_READ", document.id,
-            deviceIdentity.labelForAudit(authentication.getName(), request));
+                deviceIdentity.labelForAudit(authentication.getName(), request));
         return ResponseEntity.ok()
-            .cacheControl(CacheControl.noStore())
-            .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + document.fileName + "\"")
-            .contentType(MediaType.parseMediaType(document.contentType))
-            .body(content);
+                .cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + document.fileName + "\"")
+                .contentType(MediaType.parseMediaType(document.contentType))
+                .body(content);
     }
 
     @GetMapping("/reminders")
@@ -210,7 +228,7 @@ class HealthFeaturesController {
     @Transactional(readOnly = true)
     List<Map<String, Object>> reminders(Authentication authentication) {
         return reminders.findByOwnerOrderByDueAtAsc(authentication.getName()).stream()
-            .map(this::reminderView).toList();
+                .map(this::reminderView).toList();
     }
 
     @PostMapping("/reminders")
@@ -221,9 +239,9 @@ class HealthFeaturesController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Loại nhắc không hợp lệ.");
         }
         Map<String, Object> payload = Map.of("type", input.type(), "title", input.title().trim(),
-            "details", input.details() == null ? "" : input.details().trim());
+                "details", input.details() == null ? "" : input.details().trim());
         HealthReminder reminder = new HealthReminder(UUID.randomUUID().toString(), authentication.getName(),
-            encrypt(payload), input.dueAt(), input.repeatDaily(), Instant.now());
+                encrypt(payload), input.dueAt(), input.repeatDaily(), Instant.now());
         reminders.save(reminder);
         audit.append(authentication.getName(), "REMINDER_CREATED", reminder.id);
         return reminderView(reminder);
@@ -234,7 +252,7 @@ class HealthFeaturesController {
     @Transactional
     Map<String, String> deleteReminder(Authentication authentication, @PathVariable String id) {
         HealthReminder reminder = reminders.findByIdAndOwner(id, authentication.getName())
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
         reminders.delete(reminder);
         audit.append(authentication.getName(), "REMINDER_DELETED", id);
         return Map.of("status", "deleted");
@@ -245,26 +263,28 @@ class HealthFeaturesController {
     @Transactional(readOnly = true)
     List<Map<String, Object>> patientContributions(Authentication authentication) {
         return contributions.findByOwnerOrderByCreatedAtDesc(authentication.getName()).stream()
-            .map(this::contributionView).toList();
+                .map(this::contributionView).toList();
     }
 
     @PostMapping("/shares/{shareId}/contributions")
     @PreAuthorize("hasRole('DOCTOR')")
     @Transactional
     Map<String, Object> createContribution(Authentication authentication, @PathVariable String shareId,
-                                           @Valid @RequestBody ContributionInput input) {
-        ShareSession share = activeDoctorShare(authentication.getName(), shareId);
+            @Valid @RequestBody ContributionInput input) {
+        Instant now = Instant.now();
+        ShareSession share = ShareSessionSupport.requireActiveDoctorShare(shares, authentication.getName(), shareId,
+                now);
         if (!Boolean.TRUE.equals(share.allowDoctorNotes)) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Bệnh nhân chưa cho phép gửi ghi chú hoặc đơn thuốc.");
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Bệnh nhân chưa cho phép gửi ghi chú hoặc đơn thuốc.");
         }
         if (!Set.of("NOTE", "PRESCRIPTION").contains(input.type())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Loại ghi chú không hợp lệ.");
         }
-        Instant now = Instant.now();
         Map<String, Object> payload = Map.of("type", input.type(), "title", input.title().trim(),
-            "content", input.content().trim());
+                "content", input.content().trim());
         DoctorContribution contribution = new DoctorContribution(UUID.randomUUID().toString(), share.owner,
-            authentication.getName(), shareId, "PENDING", encrypt(payload), now);
+                authentication.getName(), shareId, "PENDING", encrypt(payload), now);
         contributions.save(contribution);
         audit.append(authentication.getName(), share.owner, "DOCTOR_CONTRIBUTION_SUBMITTED", contribution.id);
         return contributionView(contribution);
@@ -294,19 +314,9 @@ class HealthFeaturesController {
         return contributionView(contribution);
     }
 
-    private ShareSession activeDoctorShare(String doctor, String shareId) {
-        ShareSession share = shares.findById(shareId)
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
-        if (!Objects.equals(share.doctor, doctor) || !share.approved || share.revoked
-            || !share.expiresAt.isAfter(Instant.now())) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Phiên chia sẻ không còn hiệu lực.");
-        }
-        return share;
-    }
-
     private DoctorContribution ownedContribution(String owner, String id) {
         DoctorContribution contribution = contributions.findById(id)
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
         if (!contribution.owner.equals(owner)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         }
@@ -320,16 +330,7 @@ class HealthFeaturesController {
     }
 
     private List<String> scopes(ShareSession share) {
-        try {
-            return json.readValue(crypto.decrypt(share.encryptedScope), new TypeReference<>() {});
-        } catch (Exception error) {
-            throw new IllegalStateException("Could not read the encrypted share scope.", error);
-        }
-    }
-
-    private static boolean documentAllowed(List<String> scopes, HealthDocument document) {
-        return scopes.contains("Tất cả hồ sơ") || scopes.contains("Tài liệu")
-            || scopes.contains(document.type) || scopes.contains(document.title);
+        return ShareSessionSupport.readScopes(share, crypto, json);
     }
 
     private Map<String, Object> profileView(PatientProfile profile, boolean exists) {
@@ -346,7 +347,8 @@ class HealthFeaturesController {
             return result;
         }
         try {
-            result.putAll(json.readValue(crypto.decrypt(profile.encryptedPayload), new TypeReference<>() {}));
+            result.putAll(json.readValue(crypto.decrypt(profile.encryptedPayload), new TypeReference<>() {
+            }));
         } catch (Exception error) {
             throw new IllegalStateException("Could not read the encrypted patient profile.", error);
         }
@@ -372,7 +374,8 @@ class HealthFeaturesController {
     private Map<String, Object> reminderView(HealthReminder reminder) {
         try {
             Map<String, Object> result = new LinkedHashMap<>(json.readValue(
-                crypto.decrypt(reminder.encryptedPayload), new TypeReference<>() {}));
+                    crypto.decrypt(reminder.encryptedPayload), new TypeReference<>() {
+                    }));
             result.put("id", reminder.id);
             result.put("dueAt", reminder.dueAt);
             result.put("repeatDaily", reminder.repeatDaily);
@@ -385,7 +388,8 @@ class HealthFeaturesController {
     private Map<String, Object> contributionView(DoctorContribution contribution) {
         try {
             Map<String, Object> result = new LinkedHashMap<>(json.readValue(
-                crypto.decrypt(contribution.encryptedPayload), new TypeReference<>() {}));
+                    crypto.decrypt(contribution.encryptedPayload), new TypeReference<>() {
+                    }));
             result.put("id", contribution.id);
             result.put("shareId", contribution.shareId);
             result.put("doctor", contribution.doctor);
@@ -408,31 +412,35 @@ class HealthFeaturesController {
 
     private static String validImageType(byte[] bytes, String contentType) {
         if ("image/jpeg".equals(contentType) && bytes.length >= 3
-            && (bytes[0] & 0xff) == 0xff && (bytes[1] & 0xff) == 0xd8 && (bytes[2] & 0xff) == 0xff) {
+                && (bytes[0] & 0xff) == 0xff && (bytes[1] & 0xff) == 0xd8 && (bytes[2] & 0xff) == 0xff) {
             return "image/jpeg";
         }
-        byte[] png = {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+        byte[] png = { (byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
         if ("image/png".equals(contentType) && bytes.length >= png.length
-            && Arrays.equals(Arrays.copyOf(bytes, png.length), png)) {
+                && Arrays.equals(Arrays.copyOf(bytes, png.length), png)) {
             return "image/png";
         }
         return null;
     }
 
     private static String safeFilename(String original) {
-        if (original == null || original.isBlank()) return "health-document";
+        if (original == null || original.isBlank())
+            return "health-document";
         String base = original.replace('\\', '/');
         base = base.substring(base.lastIndexOf('/') + 1).replaceAll("[^A-Za-z0-9._-]", "_");
         return base.substring(0, Math.min(base.length(), 120));
     }
 
     record ProfileInput(@Size(max = 120) String bloodType, @Size(max = 2000) String allergies,
-                        @Size(max = 2000) String chronicConditions, @Size(max = 2000) String currentMedications,
-                        @Size(max = 120) String emergencyContactName, @Size(max = 40) String emergencyContactPhone) {}
+            @Size(max = 2000) String chronicConditions, @Size(max = 2000) String currentMedications,
+            @Size(max = 120) String emergencyContactName, @Size(max = 40) String emergencyContactPhone) {
+    }
 
     record ReminderInput(@NotBlank @Size(max = 20) String type, @NotBlank @Size(max = 160) String title,
-                         @Size(max = 1000) String details, @NotNull Instant dueAt, boolean repeatDaily) {}
+            @Size(max = 1000) String details, @NotNull Instant dueAt, boolean repeatDaily) {
+    }
 
     record ContributionInput(@NotBlank @Size(max = 20) String type, @NotBlank @Size(max = 160) String title,
-                             @NotBlank @Size(max = 4000) String content) {}
+            @NotBlank @Size(max = 4000) String content) {
+    }
 }

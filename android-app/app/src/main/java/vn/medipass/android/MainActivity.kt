@@ -6,6 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.TimePickerDialog
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -27,6 +31,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.setPadding
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -53,12 +58,14 @@ import vn.medipass.android.api.ApiRecord
 import vn.medipass.android.api.ContributionInput
 import vn.medipass.android.api.CurrentUser
 import vn.medipass.android.api.DoctorContribution
+import vn.medipass.android.api.ExtensionInput
 import vn.medipass.android.api.HealthDocument
 import vn.medipass.android.api.MediPassApi
 import vn.medipass.android.api.OtpInput
 import vn.medipass.android.api.PasswordResetInput
 import vn.medipass.android.api.PatientProfile
 import vn.medipass.android.api.ProfileInput
+import vn.medipass.android.api.ReasonInput
 import vn.medipass.android.api.ReviewInput
 import vn.medipass.android.api.Reminder
 import vn.medipass.android.api.ReminderInput
@@ -86,7 +93,26 @@ class MainActivity : FragmentActivity() {
     private var pendingExport: File? = null
     private var liveUpdates: Job? = null
     private val knownShareRequests = mutableSetOf<String>()
+    private val knownDoctorActiveShares = mutableSetOf<String>()
     private val knownSecurityAlerts = mutableSetOf<Long>()
+    private var activeSharedDialog: AlertDialog? = null
+    private val pushUpdateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val kind = intent?.getStringExtra(MediPassMessagingService.EXTRA_KIND).orEmpty()
+            val role = roleOf(currentUser)
+            when {
+                role == "PATIENT" && kind.startsWith("SHARE") -> showPatient()
+                role == "DOCTOR" && kind.startsWith("SHARE") -> {
+                    if (kind == "SHARE_REVOKED") {
+                        activeSharedDialog?.dismiss()
+                        activeSharedDialog = null
+                        message("Quyền xem hồ sơ vừa bị bệnh nhân thu hồi.")
+                    }
+                    showDoctor()
+                }
+            }
+        }
+    }
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private val documentCapture = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == RESULT_OK) showPatient()
@@ -117,13 +143,23 @@ class MainActivity : FragmentActivity() {
     }
 
     private val scannerResult = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val token = result.data?.getStringExtra(QrScannerActivity.EXTRA_TOKEN)
-        if (result.resultCode == RESULT_OK && !token.isNullOrBlank()) {
+        val raw = result.data?.getStringExtra(QrScannerActivity.EXTRA_TOKEN).orEmpty().trim()
+        val token = if ('#' in raw) raw.substringAfter('#').trim() else raw
+        if (result.resultCode == RESULT_OK && token.isNotBlank()) {
             lifecycleScope.launch {
                 runApiAction("Đang kiểm tra mã QR…") {
                     val response = api.scanShare(api.csrf().token, mapOf("token" to token))
                     showDoctor()
-                    message("Đã gửi yêu cầu cho ${response.patient}; bác sĩ ${response.doctorName} · ${response.doctorFacility}.")
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Đã gửi yêu cầu xem hồ sơ")
+                        .setMessage(
+                            "Bệnh nhân: ${response.patient}\n" +
+                                "Bác sĩ: ${response.doctorName} · ${response.doctorFacility}\n\n" +
+                                "Mã đối chiếu: ${response.verificationCode}\n" +
+                                "Hãy đọc mã này để bệnh nhân xác nhận. Yêu cầu tự hết hạn sau 10 phút."
+                        )
+                        .setPositiveButton("Đã hiểu", null)
+                        .show()
                 }
             }
         }
@@ -132,10 +168,19 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        ContextCompat.registerReceiver(
+            this,
+            pushUpdateReceiver,
+            IntentFilter(MediPassMessagingService.ACTION_MEDIPASS_PUSH),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         renderLogin()
     }
 
     override fun onDestroy() {
+        unregisterReceiver(pushUpdateReceiver)
+        activeSharedDialog?.dismiss()
+        activeSharedDialog = null
         liveUpdates?.cancel()
         pendingExport?.delete()
         pendingExport = null
@@ -375,6 +420,10 @@ class MainActivity : FragmentActivity() {
         val contributionsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         page.addView(contributionsContainer)
         page.addView(label("Phiên chia sẻ", 18, true))
+        val revokeAllButton = actionButton("Thu hồi tất cả phiên đang mở", false) { revokeAllShares() }.apply {
+            visibility = View.GONE
+        }
+        page.addView(revokeAllButton)
         val sharesContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         sharesContainer.tag = "patient-shares"
         page.addView(sharesContainer)
@@ -469,9 +518,11 @@ class MainActivity : FragmentActivity() {
                 val sessions = api.patientShares()
                 if (sessions.isEmpty()) sharesContainer.addView(label("Chưa có phiên chia sẻ.", 13))
                 sessions.forEach { sharesContainer.addView(patientShareCard(it)) }
+                val hasRevocable = sessions.any { effectiveStatus(it) in setOf("AWAITING_SCAN", "PENDING_APPROVAL", "ACTIVE") }
+                revokeAllButton.visibility = if (hasRevocable) View.VISIBLE else View.GONE
                 knownShareRequests.clear()
-                knownShareRequests.addAll(sessions.filter { it.requested && !it.revoked }.map { it.id })
-                startPatientSharePolling()
+                knownShareRequests.addAll(sessions.filter { effectiveStatus(it) == "PENDING_APPROVAL" }.map { it.id })
+                startPatientSharePolling(revokeAllButton)
             } catch (error: Exception) {
                 remoteContainer.addView(label("Không tải được dữ liệu API: ${errorText(error)}", 13))
                 sharesContainer.addView(label("Không tải được phiên chia sẻ.", 13))
@@ -486,40 +537,132 @@ class MainActivity : FragmentActivity() {
         page.addView(actionButton("Quét mã QR bằng camera", true) {
             scannerResult.launch(android.content.Intent(this, QrScannerActivity::class.java))
         })
-        page.addView(actionButton("Làm mới phiên được duyệt", false) { showDoctor() })
-        page.addView(label("Phiên đã được bệnh nhân duyệt", 18, true))
+        page.addView(actionButton("Làm mới danh sách phiên", false) { showDoctor() })
+        page.addView(label("Phiên chia sẻ của bạn", 18, true))
         val sessionsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         page.addView(sessionsContainer)
         lifecycleScope.launch {
             try {
-                val sessions = api.doctorShares()
-                if (sessions.isEmpty()) sessionsContainer.addView(label("Chưa có phiên đang hiệu lực.", 13))
-                sessions.forEach { session ->
-                    val card = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(12)
-                        setBackgroundColor(Color.WHITE)
-                    }
-                    card.addView(actionButton("${session.owner} · Mở hồ sơ", false) {
-                        lifecycleScope.launch {
-                            runApiAction("Đang tải hồ sơ…") {
-                                showSharedHealth(session)
-                            }
-                        }
-                    })
-                    if (session.allowDoctorNotes) {
-                        card.addView(actionButton("Gửi ghi chú / đơn thuốc", false) {
-                            contributeDialog(session)
-                        })
-                    }
-                    card.addView(label("Phạm vi: ${session.scopes.joinToString()}", 12))
-                    sessionsContainer.addView(card)
-                }
+                val sessions = api.doctorShares(includeHistory = true)
+                renderDoctorSessions(sessionsContainer, sessions)
+                knownDoctorActiveShares.clear()
+                knownDoctorActiveShares.addAll(sessions.filter { effectiveStatus(it) == "ACTIVE" }.map { it.id })
+                startDoctorSharePolling(sessionsContainer)
             } catch (error: Exception) {
                 sessionsContainer.addView(label("Không tải được phiên: ${errorText(error)}", 13))
             }
         }
         page.addView(label("Tài khoản bác sĩ cần được máy chủ cấp quyền. Quét QR chỉ gửi yêu cầu; bệnh nhân phải duyệt trước khi đọc hồ sơ.", 12))
+    }
+
+    private fun renderDoctorSessions(container: LinearLayout, sessions: List<ShareSession>) {
+        container.removeAllViews()
+        if (sessions.isEmpty()) {
+            container.addView(label("Chưa có phiên chia sẻ nào.", 13))
+            return
+        }
+        sessions.forEach { session ->
+            val st = effectiveStatus(session)
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(14)
+                setBackgroundColor(Color.WHITE)
+            }
+            val statusLabel = when (st) {
+                "ACTIVE" -> "Đang hiệu lực · ${remainingTimeText(session.expiresAt)}"
+                "PENDING_APPROVAL" -> "Đang chờ bệnh nhân duyệt"
+                "REVOKED" -> "Đã bị bệnh nhân thu hồi"
+                "DENIED" -> "Bệnh nhân đã từ chối"
+                "EXPIRED" -> "Đã hết hạn"
+                else -> st
+            }
+            card.addView(label("${session.owner} · $statusLabel", 14, true))
+            card.addView(label("Phạm vi: ${session.scopes.joinToString()}", 12))
+            if (session.maxViews != null) {
+                card.addView(label("Lượt xem: ${session.viewCount}/${session.maxViews}", 12))
+            }
+            if (st == "PENDING_APPROVAL") {
+                if (!session.verificationCode.isNullOrBlank()) {
+                    card.addView(label("Mã đối chiếu với bệnh nhân: ${session.verificationCode}", 14, true))
+                }
+                if (!session.approvalExpiresAt.isNullOrBlank()) {
+                    card.addView(label("Hết hạn duyệt lúc ${shortTimeText(session.approvalExpiresAt)}", 12))
+                }
+            }
+            if ((st == "REVOKED" || st == "DENIED") && !session.decisionReason.isNullOrBlank()) {
+                card.addView(label("Lý do: ${session.decisionReason}", 12))
+            }
+            if (st == "ACTIVE") {
+                card.addView(actionButton("Mở hồ sơ", true) {
+                    lifecycleScope.launch {
+                        runApiAction("Đang tải hồ sơ…") {
+                            showSharedHealth(session)
+                        }
+                    }
+                })
+                if (session.allowDoctorNotes) {
+                    card.addView(actionButton("Gửi ghi chú / đơn thuốc", false) {
+                        contributeDialog(session)
+                    })
+                }
+                if (session.extensionRequestedMinutes != null) {
+                    card.addView(label("Đang chờ bệnh nhân duyệt gia hạn +${session.extensionRequestedMinutes} phút.", 12))
+                } else {
+                    val extRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    extRow.addView(actionButton("Gia hạn +15p", false) {
+                        requestExtension(session.id, 15, container)
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                    extRow.addView(actionButton("Gia hạn +30p", false) {
+                        requestExtension(session.id, 30, container)
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                    card.addView(extRow)
+                }
+            }
+            container.addView(card)
+            container.addView(spacer(8))
+        }
+    }
+
+    private fun requestExtension(shareId: String, minutes: Int, container: LinearLayout) {
+        lifecycleScope.launch {
+            runApiAction("Đang gửi yêu cầu gia hạn…") {
+                api.requestShareExtension(api.csrf().token, shareId, ExtensionInput(minutes))
+                message("Đã gửi yêu cầu gia hạn +$minutes phút đến bệnh nhân.")
+                val sessions = api.doctorShares(includeHistory = true)
+                renderDoctorSessions(container, sessions)
+            }
+        }
+    }
+
+    private fun startDoctorSharePolling(container: LinearLayout) {
+        liveUpdates?.cancel()
+        liveUpdates = lifecycleScope.launch {
+            while (isActive) {
+                delay(10_000)
+                try {
+                    val sessions = api.doctorShares(includeHistory = true)
+                    val currentlyActive = sessions.filter { effectiveStatus(it) == "ACTIVE" }.map { it.id }.toSet()
+                    val revokedNow = knownDoctorActiveShares.any { id ->
+                        sessions.firstOrNull { it.id == id }?.let { effectiveStatus(it) == "REVOKED" } == true
+                    }
+                    if (revokedNow) {
+                        postPrivateNotification(
+                            4200,
+                            "Quyền xem hồ sơ đã bị thu hồi",
+                            "Bệnh nhân vừa thu hồi quyền truy cập hồ sơ của bạn."
+                        )
+                        message("Bệnh nhân đã thu hồi quyền xem hồ sơ.")
+                    }
+                    knownDoctorActiveShares.clear()
+                    knownDoctorActiveShares.addAll(currentlyActive)
+                    container.post { renderDoctorSessions(container, sessions) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    // Ignore transient network failures during background doctor poll
+                }
+            }
+        }
     }
 
     private fun showAdmin() {
@@ -567,7 +710,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun startPatientSharePolling() {
+    private fun startPatientSharePolling(revokeAllButton: Button? = null) {
         liveUpdates?.cancel()
         val container = page.findViewWithTag<LinearLayout>("patient-shares")
         liveUpdates = lifecycleScope.launch {
@@ -575,7 +718,7 @@ class MainActivity : FragmentActivity() {
                 delay(15_000)
                 try {
                     val sessions = api.patientShares()
-                    val pending = sessions.filter { it.requested && !it.revoked && !it.approved }
+                    val pending = sessions.filter { effectiveStatus(it) == "PENDING_APPROVAL" }
                     val newRequests = pending.filter { knownShareRequests.add(it.id) }
                     if (newRequests.isNotEmpty()) {
                         postPrivateNotification(
@@ -583,10 +726,13 @@ class MainActivity : FragmentActivity() {
                             "Yêu cầu chia sẻ hồ sơ",
                             "Có bác sĩ đang chờ bạn xác nhận trong MediPass."
                         )
-                        container?.post {
-                            container.removeAllViews()
-                            sessions.forEach { container.addView(patientShareCard(it)) }
-                        }
+                    }
+                    container?.post {
+                        container.removeAllViews()
+                        if (sessions.isEmpty()) container.addView(label("Chưa có phiên chia sẻ.", 13))
+                        sessions.forEach { container.addView(patientShareCard(it)) }
+                        val hasRevocable = sessions.any { effectiveStatus(it) in setOf("AWAITING_SCAN", "PENDING_APPROVAL", "ACTIVE") }
+                        revokeAllButton?.visibility = if (hasRevocable) View.VISIBLE else View.GONE
                     }
                 } catch (error: CancellationException) {
                     throw error
@@ -670,8 +816,17 @@ class MainActivity : FragmentActivity() {
     private fun auditActionName(action: String): String = when (action) {
         "SHARED_RECORDS_READ" -> "Bác sĩ xem hồ sơ"
         "SHARED_PROFILE_READ" -> "Bác sĩ xem hồ sơ tóm tắt"
+        "SHARED_DOCUMENTS_LIST" -> "Bác sĩ xem danh sách tài liệu"
         "SHARED_DOCUMENT_READ" -> "Bác sĩ xem tài liệu"
         "SHARE_SCAN_REQUEST" -> "Bác sĩ quét mã QR"
+        "SHARE_APPROVE" -> "Bệnh nhân duyệt yêu cầu"
+        "SHARE_DENY" -> "Bệnh nhân từ chối yêu cầu"
+        "SHARE_REVOKE" -> "Bệnh nhân thu hồi quyền"
+        "SHARE_REVOKE_ALL" -> "Bệnh nhân thu hồi tất cả phiên"
+        "SHARE_QR_REGENERATED" -> "Tạo lại mã QR"
+        "SHARE_EXTENSION_REQUESTED" -> "Bác sĩ xin gia hạn"
+        "SHARE_EXTENSION_APPROVED" -> "Bệnh nhân duyệt gia hạn"
+        "SHARE_EXTENSION_DENIED" -> "Bệnh nhân từ chối gia hạn"
         else -> action
     }
 
@@ -1112,10 +1267,28 @@ class MainActivity : FragmentActivity() {
         val durations = arrayOf("15 phút", "30 phút", "2 giờ", "1 ngày")
         val durationValues = intArrayOf(15, 30, 120, 1440)
         var durationIndex = 1
+        val qrTtls = arrayOf("2 phút", "5 phút", "10 phút")
+        val qrTtlValues = intArrayOf(2, 5, 10)
+        var qrTtlIndex = 1
+        val maxViewLabels = arrayOf("Không giới hạn lượt xem", "Tối đa 1 lượt", "Tối đa 3 lượt", "Tối đa 5 lượt")
+        val maxViewValues = arrayOf<Int?>(null, 1, 3, 5)
+        var maxViewIndex = 0
+        val lookbackLabels = arrayOf("Mọi thời điểm", "3 tháng gần nhất", "6 tháng gần nhất", "12 tháng gần nhất")
+        val lookbackValues = arrayOf<Int?>(null, 3, 6, 12)
+        var lookbackIndex = 0
+
+        val selectedRecordIds = linkedSetOf<String>()
+        val selectedDocumentIds = linkedSetOf<String>()
+
         val allowDoctorNotes = CheckBox(this).apply {
             text = "Cho phép bác sĩ gửi ghi chú / đơn thuốc để tôi duyệt"
         }
-        val durationButton = Button(this).apply { text = "Thời hạn: ${durations[durationIndex]}" }
+        val durationButton = Button(this).apply { text = "Thời hạn xem (từ lúc duyệt): ${durations[durationIndex]}" }
+        val qrTtlButton = Button(this).apply { text = "Thời gian sống mã QR: ${qrTtls[qrTtlIndex]}" }
+        val maxViewButton = Button(this).apply { text = "Giới hạn lượt xem: ${maxViewLabels[maxViewIndex]}" }
+        val lookbackButton = Button(this).apply { text = "Khoảng thời gian: ${lookbackLabels[lookbackIndex]}" }
+        val specificItemsButton = Button(this).apply { text = "Chọn từng bản ghi cụ thể (tất cả theo phạm vi)" }
+
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24)
@@ -1130,27 +1303,87 @@ class MainActivity : FragmentActivity() {
                 addView(checkbox)
             }
             addView(durationButton)
+            addView(qrTtlButton)
+            addView(maxViewButton)
+            addView(lookbackButton)
+            addView(specificItemsButton)
             addView(allowDoctorNotes)
-            addView(label("Bác sĩ chỉ xem được mục đã chọn sau khi bạn duyệt phiên.", 12))
+            addView(label("Bác sĩ chỉ xem được mục đã chọn sau khi bạn duyệt phiên. Thời hạn xem tính từ lúc duyệt.", 12))
         }
         durationButton.setOnClickListener {
             AlertDialog.Builder(this)
-                .setTitle("Thời hạn")
+                .setTitle("Thời hạn xem (tính từ lúc duyệt)")
                 .setSingleChoiceItems(durations, durationIndex) { dialog, which ->
                     durationIndex = which
-                    durationButton.text = "Thời hạn: ${durations[which]}"
+                    durationButton.text = "Thời hạn xem (từ lúc duyệt): ${durations[which]}"
                     dialog.dismiss()
                 }
                 .setNegativeButton("Hủy", null)
                 .show()
         }
+        qrTtlButton.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Thời gian sống của mã QR")
+                .setSingleChoiceItems(qrTtls, qrTtlIndex) { dialog, which ->
+                    qrTtlIndex = which
+                    qrTtlButton.text = "Thời gian sống mã QR: ${qrTtls[which]}"
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Hủy", null)
+                .show()
+        }
+        maxViewButton.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Giới hạn số lượt xem")
+                .setSingleChoiceItems(maxViewLabels, maxViewIndex) { dialog, which ->
+                    maxViewIndex = which
+                    maxViewButton.text = "Giới hạn lượt xem: ${maxViewLabels[which]}"
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Hủy", null)
+                .show()
+        }
+        lookbackButton.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Khoảng thời gian dữ liệu")
+                .setSingleChoiceItems(lookbackLabels, lookbackIndex) { dialog, which ->
+                    lookbackIndex = which
+                    lookbackButton.text = "Khoảng thời gian: ${lookbackLabels[which]}"
+                    selectedRecordIds.clear()
+                    selectedDocumentIds.clear()
+                    specificItemsButton.text = "Chọn từng bản ghi cụ thể (tất cả theo phạm vi)"
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Hủy", null)
+                .show()
+        }
+        specificItemsButton.setOnClickListener {
+            val chosenScopes = scopes.filterIndexed { index, _ -> selected[index] }
+            if (chosenScopes.isEmpty()) {
+                message("Chọn ít nhất một loại hồ sơ trước.")
+                return@setOnClickListener
+            }
+            pickSpecificItemsDialog(chosenScopes, lookbackValues[lookbackIndex], selectedRecordIds, selectedDocumentIds) {
+                val total = selectedRecordIds.size + selectedDocumentIds.size
+                specificItemsButton.text = if (total == 0) {
+                    "Chọn từng bản ghi cụ thể (tất cả theo phạm vi)"
+                } else {
+                    "Đã chọn $total bản ghi cụ thể (tối đa 50)"
+                }
+            }
+        }
         scopeCheckboxes.forEachIndexed { index, checkbox ->
-            checkbox.setOnCheckedChangeListener { _, checked -> selected[index] = checked }
+            checkbox.setOnCheckedChangeListener { _, checked ->
+                selected[index] = checked
+                selectedRecordIds.clear()
+                selectedDocumentIds.clear()
+                specificItemsButton.text = "Chọn từng bản ghi cụ thể (tất cả theo phạm vi)"
+            }
         }
 
         AlertDialog.Builder(this)
             .setTitle("Tạo phiên chia sẻ")
-            .setView(layout)
+            .setView(ScrollView(this).apply { addView(layout) })
             .setNegativeButton("Hủy", null)
             .setPositiveButton("Tiếp tục") { _, _ ->
                 val chosenScopes = scopes.filterIndexed { index, _ -> selected[index] }
@@ -1166,9 +1399,19 @@ class MainActivity : FragmentActivity() {
                             runApiAction("Đang tạo phiên chia sẻ…") {
                                 val response = api.createShare(
                                     api.csrf().token,
-                                    ShareInput(chosenScopes, durationValues[durationIndex], allowDoctorNotes.isChecked)
+                                    ShareInput(
+                                        scopes = chosenScopes,
+                                        durationMinutes = durationValues[durationIndex],
+                                        allowDoctorNotes = allowDoctorNotes.isChecked,
+                                        qrTtlMinutes = qrTtlValues[qrTtlIndex],
+                                        maxViews = maxViewValues[maxViewIndex],
+                                        lookbackMonths = lookbackValues[lookbackIndex],
+                                        selectedRecordIds = selectedRecordIds.toList().takeIf { it.isNotEmpty() },
+                                        selectedDocumentIds = selectedDocumentIds.toList().takeIf { it.isNotEmpty() }
+                                    )
                                 )
                                 showShareQr(response)
+                                showPatient()
                             }
                         }
                     }
@@ -1177,39 +1420,206 @@ class MainActivity : FragmentActivity() {
             .show()
     }
 
-    private fun showShareQr(share: ShareResponse) {
-        val bitmap = decodeQr(share.qrDataUrl) ?: createQr(share.token)
+    private fun pickSpecificItemsDialog(
+        chosenScopes: List<String>,
+        lookbackMonths: Int?,
+        selectedRecordIds: MutableSet<String>,
+        selectedDocumentIds: MutableSet<String>,
+        onUpdated: () -> Unit
+    ) {
+        lifecycleScope.launch {
+            runApiAction("Đang tải danh sách bản ghi…") {
+                val cutoff = lookbackMonths?.let {
+                    LocalDate.now().minusMonths(it.toLong()).atStartOfDay(ZoneId.systemDefault()).toInstant()
+                }
+                val recs = api.records().filter { rec ->
+                    chosenScopes.contains(rec.type) &&
+                        (cutoff == null || parseRecordDate(rec.date)?.isBefore(cutoff) != true)
+                }
+                val docs = api.documents().filter { doc ->
+                    chosenScopes.contains(doc.type) &&
+                        (cutoff == null || parseRecordDate(doc.visitDate ?: doc.createdAt)?.isBefore(cutoff) != true)
+                }
+                val container = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(20)
+                    addView(label("Tích chọn tối đa 50 mục. Bỏ trống tất cả để chia sẻ toàn bộ phạm vi đã chọn.", 12))
+                }
+                val tempRecs = selectedRecordIds.toMutableSet()
+                val tempDocs = selectedDocumentIds.toMutableSet()
+                recs.forEach { rec ->
+                    val box = CheckBox(this@MainActivity).apply {
+                        text = "[Hồ sơ] ${rec.title} · ${rec.type} (${rec.date.orEmpty()})"
+                        isChecked = tempRecs.contains(rec.id)
+                        setOnCheckedChangeListener { button, checked ->
+                            if (checked && tempRecs.size + tempDocs.size >= 50) {
+                                button.isChecked = false
+                                message("Chỉ được chọn tối đa 50 bản ghi.")
+                            } else if (checked) tempRecs.add(rec.id) else tempRecs.remove(rec.id)
+                        }
+                    }
+                    container.addView(box)
+                }
+                docs.forEach { doc ->
+                    val box = CheckBox(this@MainActivity).apply {
+                        text = "[Tài liệu] ${doc.title} · ${doc.type} (${doc.visitDate ?: doc.createdAt.take(10)})"
+                        isChecked = tempDocs.contains(doc.id)
+                        setOnCheckedChangeListener { button, checked ->
+                            if (checked && tempRecs.size + tempDocs.size >= 50) {
+                                button.isChecked = false
+                                message("Chỉ được chọn tối đa 50 bản ghi.")
+                            } else if (checked) tempDocs.add(doc.id) else tempDocs.remove(doc.id)
+                        }
+                    }
+                    container.addView(box)
+                }
+                if (recs.isEmpty() && docs.isEmpty()) {
+                    container.addView(label("Không có bản ghi hoặc tài liệu nào phù hợp phạm vi.", 13))
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Chọn bản ghi cụ thể")
+                    .setView(ScrollView(this@MainActivity).apply { addView(container) })
+                    .setNegativeButton("Hủy", null)
+                    .setNeutralButton("Bỏ chọn tất cả") { _, _ ->
+                        selectedRecordIds.clear()
+                        selectedDocumentIds.clear()
+                        onUpdated()
+                    }
+                    .setPositiveButton("Xong") { _, _ ->
+                        selectedRecordIds.clear()
+                        selectedRecordIds.addAll(tempRecs)
+                        selectedDocumentIds.clear()
+                        selectedDocumentIds.addAll(tempDocs)
+                        onUpdated()
+                    }
+                    .show()
+            }
+        }
+    }
+
+    private fun showShareQr(initialShare: ShareResponse) {
+        var currentShare = initialShare
+        val statusLabel = label("Đang tải đồng hồ…", 16, true).apply {
+            gravity = android.view.Gravity.CENTER
+        }
+        val detailLabel = label(
+            "Đưa mã cho bác sĩ quét. Bạn cần duyệt yêu cầu trên thiết bị trước khi hồ sơ được mở.",
+            13
+        )
         val image = ImageView(this).apply {
-            setImageBitmap(bitmap)
+            setImageBitmap(decodeQr(currentShare.qrDataUrl) ?: createQr(currentShare.shareUrl.ifBlank { currentShare.token }))
             adjustViewBounds = true
             setPadding(12)
         }
-        AlertDialog.Builder(this)
+        val regenButton = actionButton("Tạo lại mã QR", true) { }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(20)
+            addView(detailLabel)
+            addView(statusLabel)
+            addView(image)
+            addView(regenButton)
+        }
+        var timerJob: Job? = null
+        fun startCountdown() {
+            timerJob?.cancel()
+            image.visibility = View.VISIBLE
+            regenButton.visibility = View.GONE
+            val expiresAt = parseRecordDate(currentShare.qrExpiresAt)
+                ?: Instant.now().plusSeconds((currentShare.qrTtlMinutes * 60L).coerceAtLeast(60L))
+            timerJob = lifecycleScope.launch {
+                while (isActive) {
+                    val remaining = java.time.Duration.between(Instant.now(), expiresAt).seconds
+                    if (remaining <= 0) {
+                        statusLabel.text = "Mã QR đã hết hạn (00:00)"
+                        detailLabel.text = "Mã QR đã tự ẩn để bảo mật. Nhấn Tạo lại mã QR nếu bác sĩ chưa kịp quét."
+                        image.visibility = View.GONE
+                        regenButton.visibility = View.VISIBLE
+                        break
+                    }
+                    val mins = remaining / 60
+                    val secs = remaining % 60
+                    statusLabel.text = String.format("Mã QR hết hạn sau: %02d:%02d", mins, secs)
+                    delay(1000)
+                }
+            }
+        }
+        regenButton.setOnClickListener {
+            lifecycleScope.launch {
+                runApiAction("Đang tạo lại mã QR…") {
+                    currentShare = api.regenerateQr(api.csrf().token, currentShare.id)
+                    image.setImageBitmap(
+                        decodeQr(currentShare.qrDataUrl) ?: createQr(currentShare.shareUrl.ifBlank { currentShare.token })
+                    )
+                    detailLabel.text = "Đưa mã cho bác sĩ quét. Bạn cần duyệt yêu cầu trên thiết bị trước khi hồ sơ được mở."
+                    startCountdown()
+                    showPatient()
+                }
+            }
+        }
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Mã QR dùng một lần")
-            .setMessage("Đưa mã cho bác sĩ quét. Bạn cần duyệt yêu cầu trên thiết bị trước khi hồ sơ được mở.")
-            .setView(image)
+            .setView(container)
             .setPositiveButton("Đóng", null)
-            .show()
+            .create()
+        dialog.setOnDismissListener { timerJob?.cancel() }
+        dialog.show()
+        startCountdown()
     }
 
     private fun patientShareCard(session: ShareSession): View {
-        val status = when {
-            session.revoked -> "Đã thu hồi"
-            session.approved -> "Đã duyệt"
-            session.requested -> "Đang chờ bạn xác nhận"
-            session.qrExpired -> "QR hết hạn"
+        val st = effectiveStatus(session)
+        val statusText = when (st) {
+            "REVOKED" -> "Đã thu hồi"
+            "DENIED" -> "Đã từ chối"
+            "ACTIVE" -> "Đang xem · ${remainingTimeText(session.expiresAt)}"
+            "PENDING_APPROVAL" -> "Đang chờ bạn xác nhận"
+            "EXPIRED" -> "Hết hạn"
             else -> "Đang chờ quét"
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(14)
             setBackgroundColor(Color.WHITE)
-            val doctorIdentity = session.doctorName.ifBlank { session.doctor.ifBlank { "Bác sĩ chưa xác định" } }
-            addView(label("$doctorIdentity · $status", 14, true))
+            val doctorIdentity = session.doctorName.ifBlank { session.doctor.ifBlank { "Chờ bác sĩ quét QR" } }
+            addView(label("$doctorIdentity · $statusText", 14, true))
             if (session.doctorFacility.isNotBlank()) addView(label("Cơ sở: ${session.doctorFacility}", 12))
-            addView(label("Phạm vi: ${session.scopes.joinToString()}", 12))
+            val filterNote = buildList {
+                session.lookbackMonths?.let { add("${it} tháng gần nhất") }
+                if (session.selectedCount > 0) add("${session.selectedCount} bản ghi cụ thể")
+                session.maxViews?.let { add("lượt xem ${session.viewCount}/$it") }
+            }.joinToString(" · ")
+            addView(label("Phạm vi: ${session.scopes.joinToString()}" + if (filterNote.isNotBlank()) "\n$filterNote" else "", 12))
+            if (st == "PENDING_APPROVAL") {
+                if (!session.verificationCode.isNullOrBlank()) {
+                    addView(label("Mã đối chiếu với bác sĩ: ${session.verificationCode}", 15, true))
+                }
+                if (!session.approvalExpiresAt.isNullOrBlank()) {
+                    addView(label("Yêu cầu tự hết hạn lúc ${shortTimeText(session.approvalExpiresAt)}", 12))
+                }
+            }
+            if ((st == "REVOKED" || st == "DENIED") && !session.decisionReason.isNullOrBlank()) {
+                addView(label("Lý do: ${session.decisionReason}", 12))
+            }
+            if (session.lastAccessedAt != null) {
+                addView(label(
+                    "$doctorIdentity đã xem (${session.accessedItemCount} mục) lúc ${shortTimeText(session.lastAccessedAt)}",
+                    12
+                ))
+            }
         }
-        if (session.requested && !session.approved && !session.revoked) {
+        if (session.extensionRequestedMinutes != null && st == "ACTIVE") {
+            card.addView(label("Bác sĩ xin gia hạn thêm ${session.extensionRequestedMinutes} phút.", 13, true))
+            val extActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            extActions.addView(actionButton("Đồng ý gia hạn", true) {
+                decideExtension(session.id, approve = true)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            extActions.addView(actionButton("Từ chối gia hạn", false) {
+                decideExtension(session.id, approve = false)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            card.addView(extActions)
+        }
+        if (st == "PENDING_APPROVAL") {
             val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             actions.addView(actionButton("Đồng ý", true) {
                 updateShare(session.id, approve = true)
@@ -1218,42 +1628,75 @@ class MainActivity : FragmentActivity() {
                 updateShare(session.id, approve = false)
             }, LinearLayout.LayoutParams(0, -2, 1f))
             card.addView(actions)
-        } else if (session.approved && !session.revoked) {
+        } else if (st == "ACTIVE") {
             card.addView(actionButton("Thu hồi quyền", false) { revokeShare(session.id) })
+        } else if ((st == "AWAITING_SCAN" || st == "EXPIRED") && !session.requested && !session.approved && !session.revoked) {
+            card.addView(actionButton("Tạo lại mã QR", false) {
+                lifecycleScope.launch {
+                    runApiAction("Đang tạo lại mã QR…") {
+                        val refreshed = api.regenerateQr(api.csrf().token, session.id)
+                        showShareQr(refreshed)
+                        showPatient()
+                    }
+                }
+            })
         }
         return card
     }
 
     private fun updateShare(id: String, approve: Boolean) {
-        val perform = {
-            lifecycleScope.launch {
-                runApiAction(if (approve) "Đang duyệt…" else "Đang từ chối…") {
-                    val csrf = api.csrf().token
-                    if (approve) api.approveShare(csrf, id) else api.denyShare(csrf, id)
-                    showPatient()
-                }
-            }
-        }
         if (!approve) {
-            perform()
+            val reasonInput = EditText(this).apply { hint = "Lý do từ chối (không bắt buộc)" }
+            AlertDialog.Builder(this)
+                .setTitle("Từ chối yêu cầu xem?")
+                .setView(reasonInput)
+                .setNegativeButton("Hủy", null)
+                .setPositiveButton("Từ chối") { _, _ ->
+                    lifecycleScope.launch {
+                        runApiAction("Đang từ chối…") {
+                            api.denyShare(
+                                api.csrf().token,
+                                id,
+                                ReasonInput(reasonInput.text.toString().trim().ifBlank { null })
+                            )
+                            showPatient()
+                        }
+                    }
+                }
+                .show()
             return
         }
         DeviceSecurity.authenticate(this, "Xác thực để duyệt quyền truy cập") { authenticated, failure ->
-            if (authenticated) perform() else if (failure != null) message(failure)
+            if (authenticated) {
+                lifecycleScope.launch {
+                    runApiAction("Đang duyệt…") {
+                        api.approveShare(api.csrf().token, id)
+                        showPatient()
+                    }
+                }
+            } else if (failure != null) {
+                message(failure)
+            }
         }
     }
 
     private fun revokeShare(id: String) {
+        val reasonInput = EditText(this).apply { hint = "Lý do thu hồi (không bắt buộc)" }
         AlertDialog.Builder(this)
             .setTitle("Thu hồi phiên?")
-            .setMessage("Bác sĩ sẽ mất quyền truy cập ngay.")
+            .setMessage("Bác sĩ sẽ mất quyền truy cập ngay và mọi ghi chú đang chờ của phiên này sẽ bị hủy.")
+            .setView(reasonInput)
             .setNegativeButton("Hủy", null)
             .setPositiveButton("Thu hồi") { _, _ ->
                 DeviceSecurity.authenticate(this, "Xác thực để thu hồi quyền truy cập") { authenticated, failure ->
                     if (authenticated) {
                         lifecycleScope.launch {
                             runApiAction("Đang thu hồi…") {
-                                api.revokeShare(api.csrf().token, id)
+                                api.revokeShare(
+                                    api.csrf().token,
+                                    id,
+                                    ReasonInput(reasonInput.text.toString().trim().ifBlank { null })
+                                )
                                 showPatient()
                             }
                         }
@@ -1263,6 +1706,68 @@ class MainActivity : FragmentActivity() {
                 }
             }
             .show()
+    }
+
+    private fun revokeAllShares() {
+        AlertDialog.Builder(this)
+            .setTitle("Thu hồi tất cả phiên chia sẻ?")
+            .setMessage("Toàn bộ phiên đang chờ quét, chờ duyệt hoặc đang xem sẽ bị thu hồi ngay.")
+            .setNegativeButton("Hủy", null)
+            .setPositiveButton("Thu hồi tất cả") { _, _ ->
+                DeviceSecurity.authenticate(this, "Xác thực để thu hồi tất cả phiên") { authenticated, failure ->
+                    if (authenticated) {
+                        lifecycleScope.launch {
+                            runApiAction("Đang thu hồi tất cả…") {
+                                val result = api.revokeAllShares(api.csrf().token)
+                                message("Đã thu hồi ${result.revokedCount} phiên chia sẻ.")
+                                showPatient()
+                            }
+                        }
+                    } else if (failure != null) {
+                        message(failure)
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun decideExtension(id: String, approve: Boolean) {
+        lifecycleScope.launch {
+            runApiAction(if (approve) "Đang duyệt gia hạn…" else "Đang từ chối gia hạn…") {
+                val csrf = api.csrf().token
+                if (approve) api.approveShareExtension(csrf, id) else api.denyShareExtension(csrf, id)
+                showPatient()
+            }
+        }
+    }
+
+    private fun effectiveStatus(session: ShareSession): String {
+        if (session.status.isNotBlank()) return session.status
+        return when {
+            session.revoked -> "REVOKED"
+            session.approved -> "ACTIVE"
+            session.requested -> "PENDING_APPROVAL"
+            session.qrExpired -> "EXPIRED"
+            else -> "AWAITING_SCAN"
+        }
+    }
+
+    private fun remainingTimeText(expiresAt: String): String {
+        val instant = parseRecordDate(expiresAt) ?: return ""
+        val seconds = java.time.Duration.between(Instant.now(), instant).seconds
+        if (seconds <= 0) return "Đã hết hạn"
+        val hours = seconds / 3600
+        val mins = (seconds % 3600) / 60
+        val secs = seconds % 60
+        return if (hours > 0) String.format("còn %d giờ %02d phút", hours, mins)
+        else String.format("còn %02d:%02d", mins, secs)
+    }
+
+    private fun shortTimeText(value: String): String = try {
+        DateTimeFormatter.ofPattern("HH:mm dd/MM")
+            .withZone(ZoneId.systemDefault()).format(Instant.parse(value))
+    } catch (_: Exception) {
+        value
     }
 
     private fun openProfileEditor() {
@@ -1421,6 +1926,7 @@ class MainActivity : FragmentActivity() {
             val labelStatus = when (contribution.status) {
                 "PENDING" -> "Chờ bạn duyệt"
                 "APPROVED" -> "Đã duyệt"
+                "CANCELLED" -> "Đã hủy"
                 else -> "Đã từ chối"
             }
             addView(label("${contribution.title} · $labelStatus", 14, true))
@@ -1455,18 +1961,19 @@ class MainActivity : FragmentActivity() {
         }
 
     private suspend fun showSharedHealth(session: ShareSession) {
-        val records = api.sharedRecords(session.id)
-        val documents = api.sharedDocuments(session.id)
-        val profile = if (session.scopes.contains("Hồ sơ tóm tắt")) {
-            try {
-                api.sharedProfile(session.id)
-            } catch (error: HttpException) {
-                if (error.code() == 404) null else throw error
-            }
-        } else null
+        val bundle = api.sharedBundle(session.id)
+        val liveSession = bundle.share
+        val records = bundle.records
+        val documents = bundle.documents
+        val profile = bundle.profile
+        val remainingBanner = label("Thời gian còn lại: ${remainingTimeText(liveSession.expiresAt)}", 14, true)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(18)
+            addView(remainingBanner)
+            liveSession.maxViews?.let { max ->
+                addView(label("Lượt xem: ${liveSession.viewCount}/$max", 12))
+            }
             if (profile != null) {
                 addView(label("Hồ sơ tóm tắt", 16, true))
                 addView(label(
@@ -1495,11 +2002,52 @@ class MainActivity : FragmentActivity() {
             }
             if (documents.isEmpty()) addView(label("Không có ảnh tài liệu trong phạm vi.", 12))
         }
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Hồ sơ của ${session.owner}")
             .setView(ScrollView(this).apply { addView(content) })
             .setPositiveButton("Đóng", null)
-            .show()
+            .create()
+        activeSharedDialog = dialog
+        var watchJob: Job? = null
+        dialog.setOnDismissListener {
+            watchJob?.cancel()
+            if (activeSharedDialog === dialog) activeSharedDialog = null
+        }
+        dialog.show()
+        watchJob = lifecycleScope.launch {
+            var ticks = 0
+            while (isActive && dialog.isShowing) {
+                remainingBanner.text = "Thời gian còn lại: ${remainingTimeText(liveSession.expiresAt)}"
+                val expiresInstant = parseRecordDate(liveSession.expiresAt)
+                if (expiresInstant != null && !expiresInstant.isAfter(Instant.now())) {
+                    dialog.dismiss()
+                    message("Phiên chia sẻ đã hết hạn.")
+                    showDoctor()
+                    break
+                }
+                if (ticks % 5 == 0 && ticks > 0) {
+                    try {
+                        val latest = api.shareStatus(session.id)
+                        if (effectiveStatus(latest) != "ACTIVE") {
+                            dialog.dismiss()
+                            val reason = latest.decisionReason?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                            message(
+                                if (effectiveStatus(latest) == "REVOKED")
+                                    "Bệnh nhân đã thu hồi quyền truy cập$reason."
+                                else
+                                    "Phiên chia sẻ không còn hiệu lực."
+                            )
+                            showDoctor()
+                            break
+                        }
+                    } catch (_: Exception) {
+                        // Keep watching on transient errors
+                    }
+                }
+                ticks++
+                delay(1000)
+            }
+        }
     }
 
     private suspend fun openSharedDocument(shareId: String, document: HealthDocument) {

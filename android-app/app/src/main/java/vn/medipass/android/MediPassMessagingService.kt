@@ -38,6 +38,11 @@ class MediPassMessagingService : FirebaseMessagingService() {
             android.content.pm.PackageManager.PERMISSION_GRANTED) {
             NotificationManagerCompat.from(this).notify(message.messageId?.hashCode() ?: System.currentTimeMillis().toInt(), notification)
         }
+        sendBroadcast(Intent(ACTION_MEDIPASS_PUSH).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_KIND, message.data["kind"])
+            putExtra(EXTRA_SHARE_ID, message.data["shareId"])
+        })
     }
 
     private fun ensureChannel() {
@@ -55,5 +60,8 @@ class MediPassMessagingService : FirebaseMessagingService() {
 
     companion object {
         private const val CHANNEL_ID = "medipass_updates"
+        const val ACTION_MEDIPASS_PUSH = "vn.medipass.android.PUSH_UPDATE"
+        const val EXTRA_KIND = "kind"
+        const val EXTRA_SHARE_ID = "shareId"
     }
 }

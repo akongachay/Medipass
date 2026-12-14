@@ -35,9 +35,8 @@ class HealthFeaturesControllerTest {
         shares = mock(ShareSessionRepository.class);
         crypto = new CryptoService("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
         controller = new HealthFeaturesController(
-            profiles, documents, reminders, contributions, shares, crypto, mock(AuditService.class), json,
-            mock(DeviceIdentityService.class)
-        );
+                profiles, documents, reminders, contributions, shares, crypto, mock(AuditService.class), json,
+                mock(DeviceIdentityService.class));
     }
 
     @Test
@@ -46,8 +45,7 @@ class HealthFeaturesControllerTest {
         when(profiles.save(any(PatientProfile.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         controller.saveProfile(authentication("patient@example.test"), new HealthFeaturesController.ProfileInput(
-            "A+", "Peanuts", "Asthma", "Inhaler", "Emergency Contact", "0900000000"
-        ));
+                "A+", "Peanuts", "Asthma", "Inhaler", "Emergency Contact", "0900000000"));
 
         var saved = org.mockito.ArgumentCaptor.forClass(PatientProfile.class);
         verify(profiles).save(saved.capture());
@@ -64,11 +62,35 @@ class HealthFeaturesControllerTest {
         HealthDocument prescription = document("prescription-1", "Đơn thuốc");
         when(documents.findByOwnerOrderByCreatedAtDesc(share.owner)).thenReturn(List.of(lab, prescription));
 
-        List<java.util.Map<String, Object>> visible =
-            controller.sharedDocuments(authentication(share.doctor), "share-1");
+        AuditService audit = mock(AuditService.class);
+        controller = new HealthFeaturesController(
+                profiles, documents, reminders, contributions, shares, crypto, audit, json,
+                mock(DeviceIdentityService.class));
+
+        List<java.util.Map<String, Object>> visible = controller.sharedDocuments(authentication(share.doctor),
+                "share-1",
+                mock(jakarta.servlet.http.HttpServletRequest.class));
 
         assertEquals(1, visible.size());
         assertEquals("lab-1", visible.get(0).get("id"));
+        verify(audit).append(eq(share.doctor), eq(share.owner), eq("SHARED_DOCUMENTS_LIST"), eq("share-1"), any());
+    }
+
+    @Test
+    void taiLieuScopeDoesNotOpenOtherDocumentTypesOrMatchByTitle() {
+        ShareSession share = activeShare(List.of("Tài liệu"));
+        when(shares.findById("share-1")).thenReturn(Optional.of(share));
+        HealthDocument generalDoc = document("doc-1", "Tài liệu");
+        HealthDocument labNamedTaiLieu = new HealthDocument("lab-1", "patient@example.test", "Tài liệu", "Xét nghiệm",
+                "image/jpeg", "lab.jpg", "2026-03-20", "Clinic", "Diagnosis", "encrypted-content", Instant.now());
+        when(documents.findByOwnerOrderByCreatedAtDesc(share.owner)).thenReturn(List.of(generalDoc, labNamedTaiLieu));
+
+        List<java.util.Map<String, Object>> visible = controller.sharedDocuments(authentication(share.doctor),
+                "share-1",
+                mock(jakarta.servlet.http.HttpServletRequest.class));
+
+        assertEquals(1, visible.size());
+        assertEquals("doc-1", visible.get(0).get("id"));
     }
 
     @Test
@@ -77,10 +99,9 @@ class HealthFeaturesControllerTest {
         share.allowDoctorNotes = false;
         when(shares.findById("share-1")).thenReturn(Optional.of(share));
 
-        ResponseStatusException error = assertThrows(ResponseStatusException.class, () ->
-            controller.createContribution(authentication(share.doctor), "share-1",
-                new HealthFeaturesController.ContributionInput("PRESCRIPTION", "Prescription", "Details"))
-        );
+        ResponseStatusException error = assertThrows(ResponseStatusException.class,
+                () -> controller.createContribution(authentication(share.doctor), "share-1",
+                        new HealthFeaturesController.ContributionInput("PRESCRIPTION", "Prescription", "Details")));
 
         assertEquals(403, error.getStatusCode().value());
         verify(contributions, never()).save(any(DoctorContribution.class));
@@ -94,7 +115,7 @@ class HealthFeaturesControllerTest {
         when(contributions.save(any(DoctorContribution.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         var submitted = controller.createContribution(authentication(share.doctor), "share-1",
-            new HealthFeaturesController.ContributionInput("PRESCRIPTION", "Prescription", "Take once daily"));
+                new HealthFeaturesController.ContributionInput("PRESCRIPTION", "Prescription", "Take once daily"));
         var saved = org.mockito.ArgumentCaptor.forClass(DoctorContribution.class);
         verify(contributions).save(saved.capture());
         assertEquals("PENDING", submitted.get("status"));
@@ -108,8 +129,8 @@ class HealthFeaturesControllerTest {
         when(records.findByOwnerOrderByCreatedAtDesc(share.owner)).thenReturn(List.of());
         when(contributions.findByOwnerOrderByCreatedAtDesc(share.owner)).thenReturn(List.of(saved.getValue()));
         ApiController api = new ApiController(records, shares, contributions, crypto, mock(AuditService.class),
-            json, mock(AccountRepository.class), mock(SecurityAlertService.class), mock(FcmPushService.class),
-            mock(DeviceIdentityService.class));
+                json, mock(AccountRepository.class), mock(SecurityAlertService.class), mock(FcmPushService.class),
+                mock(DeviceIdentityService.class));
         var healthRecords = api.myRecords(authentication(share.owner));
         assertEquals(1, healthRecords.size());
         assertEquals("Đơn thuốc", healthRecords.get(0).get("type"));
@@ -133,7 +154,7 @@ class HealthFeaturesControllerTest {
 
     private HealthDocument document(String id, String type) {
         return new HealthDocument(id, "patient@example.test", "Document", type, "image/jpeg",
-            id + ".jpg", "2026-03-20", "Clinic", "Diagnosis", "encrypted-content", Instant.now());
+                id + ".jpg", "2026-03-20", "Clinic", "Diagnosis", "encrypted-content", Instant.now());
     }
 
     private Authentication authentication(String name) {
