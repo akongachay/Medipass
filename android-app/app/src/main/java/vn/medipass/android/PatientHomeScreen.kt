@@ -29,6 +29,7 @@ internal class PatientHomeScreen(private val host: MainActivity) {
     private val familyUi by lazy {
         FamilyRecordsUi(host, host.api, host::runApiAction, host::message)
     }
+    private val emergencyCardUi by lazy { EmergencyCardUi(host) }
 
     fun show() {
         host.liveUpdates?.cancel()
@@ -41,11 +42,13 @@ internal class PatientHomeScreen(private val host: MainActivity) {
         page.addView(host.actionButton("Thêm đơn thuốc có cấu trúc", false) { host.recordEditor.addPrescription() })
         page.addView(host.actionButton("Thêm kết quả xét nghiệm", false) { host.recordEditor.addLabResult() })
         page.addView(host.actionButton("Hồ sơ tóm tắt", false) { host.openProfileEditor() })
+        page.addView(host.actionButton("Thẻ y tế khẩn cấp (QR)", false) { emergencyCardUi.show() })
         page.addView(host.actionButton("Hồ sơ người thân", false) { familyUi.show() })
         page.addView(host.actionButton("Nhật ký truy cập", false) { host.showActivityDialog() })
         page.addView(host.actionButton("Thêm nhắc thuốc / tái khám", false) { host.addReminderDialog() })
         page.addView(host.actionButton("Thêm lịch hẹn tái khám", false) { host.scheduleUi.addAppointmentDialog() })
         page.addView(host.actionButton("Xuất hồ sơ FHIR", false) { host.exportFhir() })
+        page.addView(host.actionButton("Xuất PDF hồ sơ sức khỏe", false) { host.exportHealthSummaryPdf() })
         page.addView(host.actionButton("Nhập PDF hoặc nhiều ảnh", false) {
             host.healthFilePicker.launch("*/*")
         })

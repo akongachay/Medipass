@@ -28,7 +28,9 @@ class DeviceIdentity(context: Context) {
         }
 
     val label: String
-        get() = "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}".take(180)
+        get() = "${Build.MANUFACTURER} ${Build.MODEL} - Android ${Build.VERSION.RELEASE}"
+            .replace(Regex("[^\\x20-\\x7E]"), "")
+            .take(180)
 
     fun registration(): DeviceRegistrationInput =
         DeviceRegistrationInput(id, label, Base64.encodeToString(keyPair.public.encoded, Base64.NO_WRAP))
@@ -43,9 +45,12 @@ class DeviceIdentity(context: Context) {
             "X-MediPass-Device-ID" to id,
             "X-MediPass-Device-Time" to timestamp,
             "X-MediPass-Device-Signature" to Base64.encodeToString(signer.sign(), Base64.NO_WRAP),
-            "X-MediPass-Device" to label
+            "X-MediPass-Device" to toAsciiHeaderValue(label)
         )
     }
+
+    private fun toAsciiHeaderValue(value: String): String =
+        value.map { if (it in '\u0020'..'\u007e') it else '-' }.joinToString("")
 
     private fun loadOrCreateKeyPair(): KeyPair {
         val store = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }

@@ -142,6 +142,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private var pendingFhir: ByteArray? = null
+    private var pendingHealthSummaryPdf: ByteArray? = null
 
     internal val healthFilePicker = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (!uris.isNullOrEmpty()) patientHome.importDocuments(uris)
@@ -161,6 +162,23 @@ class MainActivity : FragmentActivity() {
             bytes.fill(0)
         }
     }
+
+    internal val healthSummaryPdfPicker =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+            val bytes = pendingHealthSummaryPdf
+            pendingHealthSummaryPdf = null
+            if (bytes == null) return@registerForActivityResult
+            try {
+                if (uri == null) return@registerForActivityResult
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw IllegalStateException("Không tạo được tệp PDF.")
+                message("Đã lưu bản PDF hồ sơ sức khỏe.")
+            } catch (error: Exception) {
+                message("Không lưu được PDF: ${errorText(error)}")
+            } finally {
+                bytes.fill(0)
+            }
+        }
 
     private val exportPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         val file = pendingExport
@@ -214,7 +232,18 @@ class MainActivity : FragmentActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         ReminderScheduler.restore(this)
-        renderLogin()
+        checkSessionOrRenderLogin()
+    }
+
+    private fun checkSessionOrRenderLogin() {
+        lifecycleScope.launch {
+            try {
+                currentUser = api.currentUser()
+                routeCurrentUser()
+            } catch (_: Exception) {
+                renderLogin()
+            }
+        }
     }
 
     internal fun exportFhir() {
@@ -226,6 +255,21 @@ class MainActivity : FragmentActivity() {
                 }
                 pendingFhir = response.body()?.bytes() ?: throw IllegalStateException("Hồ sơ FHIR rỗng.")
                 fhirPicker.launch("medipass-fhir.json")
+            }
+        }
+    }
+
+    internal fun exportHealthSummaryPdf() {
+        lifecycleScope.launch {
+            runApiAction("Đang chuẩn bị PDF hồ sơ sức khỏe…") {
+                val profile = api.profile()
+                val records = api.records()
+                val fullName = currentUser?.fullName.orEmpty()
+                val email = currentUser?.email.orEmpty()
+                pendingHealthSummaryPdf = withContext(Dispatchers.IO) {
+                    HealthSummaryPdfExporter.create(fullName, email, profile, records)
+                }
+                healthSummaryPdfPicker.launch("medipass-health-summary.pdf")
             }
         }
     }
@@ -246,7 +290,7 @@ class MainActivity : FragmentActivity() {
         page = newPage()
         val email = EditText(this).apply {
             hint = "Email"
-            inputType = InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
         }
         val password = EditText(this).apply {
             hint = "Mật khẩu"
@@ -257,7 +301,9 @@ class MainActivity : FragmentActivity() {
         page.addView(spacer(22))
         page.addView(email, fieldLayout())
         page.addView(password, fieldLayout())
-        page.addView(actionButton("Đăng nhập", true) { login(email.text.toString(), password.text.toString()) })
+        page.addView(actionButton("Đăng nhập", true) {
+            login(email.text.toString(), password.text.toString())
+        })
         page.addView(actionButton("Tạo tài khoản mới", false) { registrationDialog() })
         page.addView(actionButton("Quên mật khẩu", false) { passwordResetDialog() })
         page.addView(label("Kết nối API: ${BuildConfig.API_BASE_URL}", 11))
@@ -266,26 +312,47 @@ class MainActivity : FragmentActivity() {
     private fun login(email: String, password: String) {
         lifecycleScope.launch {
             runApiAction("Đang đăng nhập…") {
-                api.csrf()
-                api.login(email, password, api.csrf().token)
-                currentUser = api.currentUser()
+                // A stale persisted JSESSIONID can make a fresh sign-in look like an expired session.
+                api.clearLocalSession()
+                val csrf = api.csrf().token
+                try {
+                    api.login(email.trim(), password, csrf)
+                } catch (error: HttpException) {
+                    if (error.code() == 401) {
+                        throw IllegalStateException(
+                            "Máy chủ không chấp nhận đăng nhập. Hãy kiểm tra email/mật khẩu, xác minh email; tài khoản bác sĩ cần được duyệt.",
+                            error
+                        )
+                    }
+                    throw error
+                }
+                currentUser = try {
+                    api.currentUser()
+                } catch (error: HttpException) {
+                    if (error.code() == 401) {
+                        api.clearLocalSession()
+                        throw IllegalStateException(
+                            "Đăng nhập được nhưng máy chủ không giữ phiên. Hãy thử lại; nếu vẫn lỗi, kiểm tra địa chỉ API và cookie phiên.",
+                            error
+                        )
+                    }
+                    throw error
+                }
                 routeCurrentUser()
                 if (currentUser?.consentWithdrawn == false) {
                     try {
                         val csrf = api.csrf().token
                         api.registerDevice(csrf, app.deviceIdentity.registration())
                         api.reportDeviceSignals(csrf, DeviceRiskSignals.current())
-                        if (FirebaseApp.getApps(this@MainActivity).isEmpty()) {
-                            message("FCM chưa được cấu hình; thông báo sẽ chỉ cập nhật khi ứng dụng đang mở.")
-                        } else {
+                        if (FirebaseApp.getApps(this@MainActivity).isNotEmpty()) {
                             FirebaseMessaging.getInstance().token
                                 .addOnSuccessListener { token -> PushTokenWorker.enqueue(this@MainActivity, token) }
                                 .addOnFailureListener { error ->
-                                    message("Không lấy được mã thông báo push: ${errorText(error)}")
+                                    android.util.Log.w("MediPass", "Không lấy được push token: ${errorText(error)}")
                                 }
                         }
                     } catch (error: Exception) {
-                        message("Đăng nhập thành công nhưng chưa đăng ký được thiết bị tin cậy: ${errorText(error)}")
+                        android.util.Log.w("MediPass", "Đăng ký thiết bị: ${errorText(error)}")
                     }
                 }
             }
@@ -1799,7 +1866,7 @@ class MainActivity : FragmentActivity() {
         null
     }
 
-    private fun createQr(value: String): Bitmap {
+    internal fun createQr(value: String): Bitmap {
         val matrix = MultiFormatWriter().encode(value, BarcodeFormat.QR_CODE, 640, 640)
         return Bitmap.createBitmap(640, 640, Bitmap.Config.ARGB_8888).also { bitmap ->
             for (x in 0 until 640) for (y in 0 until 640) {
